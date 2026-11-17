@@ -1,0 +1,15 @@
+[package]
+name = "distroproof-protocol"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Wire types between the Distroproof agent and the panel: the plan the agent runs and the facts it reports"
+license = "Apache-2.0"
+repository = "https://github.com/Distroproof/agent"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

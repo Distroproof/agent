@@ -1,0 +1,79 @@
+# /etc/distroproof-agent/config.toml
+api_url = "https://app.distroproof.com/api/runner/v2"
+# Shown in logs and in the facts the agent sends. The panel knows the agent
+# by its token.
+name = "agent-1"
+token_file = "/etc/distroproof-agent/token"
+
+# Targets tested at the same time. Each test system gets limits.memory and
+# limits.cpus, so keep concurrency x limits within the machine.
+concurrency = 2
+
+work_dir = "/var/lib/distroproof-agent"
+docker_root = "/var/lib/docker"
+# Backpressure: no claims while less disk than this is free, or while less
+# memory than one test's limit plus this reserve is available.
+min_free_disk_gb = 10
+min_free_memory_mb = 512
+# On stop/restart, running tests may finish for this long; after that they
+# are stopped and reported (not charged).
+shutdown_grace_seconds = 60
+
+# Docker network for test systems (egress filtered by distroproof-firewall)
+# and its Linux bridge.
+network = "distroproof-test"
+bridge = "dp0"
+
+[limits]
+memory = "1536m"
+memory_swap = "2g"
+cpus = "1"
+pids = 512
+tmp_size = "1g"
+nofile = 4096
+# Most a test may write to its own filesystem (checked every timeouts.guard
+# seconds; overlay2 on ext4 has no quota). Over it the test is stopped.
+disk = "8g"
+# Uploaded tarballs and zips, checked on this host before the test: most
+# bytes once unpacked and most entries.
+archive_size = "1g"
+archive_entries = 50000
+
+# Seconds. Steps share the claim's timeout_minutes.
+[timeouts]
+http_connect = 15
+http_request = 60
+download = 600
+report = 300
+report_on_shutdown = 30
+image_pull = 900
+container_start = 120
+helper = 60
+docker_cli = 120
+# Runtime guard while guarded steps run: disk use and connections to
+# mining-pool ports.
+guard = 15
+
+# Milliseconds.
+[polling]
+idle_min_ms = 3000
+idle_max_ms = 20000
+error_min_ms = 10000
+error_max_ms = 300000
+retry_base_ms = 2000
+retry_max_ms = 30000
+
+[telemetry]
+log_format = "json"
+# GET /healthz and /metrics (Prometheus text). Loopback only.
+listen = "127.0.0.1:9187"
+summary_seconds = 900
+
+# System key (as the panel names it) -> container image. A claim must name
+# exactly this image, so the panel cannot make the agent run other images.
+# List every system this agent should test.
+[distros]
+"ubuntu-24.04" = "ubuntu:24.04"
+"debian-12" = "debian:12"
+"fedora-45" = "fedora:45"
+"alpine-3.24" = "alpine:3.24"

@@ -1,0 +1,26 @@
+#!/bin/bash
+# Point distroproof-agent back at the previous release (or the given one)
+# and restart it. Code only; config and state are untouched.
+#
+#   distroproof-agent-rollback [release-sha]
+set -euo pipefail
+BASE=/opt/distroproof-agent
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+
+if [ -n "${1:-}" ]; then
+  TARGET=$BASE/releases/$1
+else
+  TARGET=""
+  [ -L "$BASE/previous" ] && TARGET=$(readlink -f "$BASE/previous")
+fi
+[ -n "$TARGET" ] && [ -x "$TARGET/distroproof-agent" ] || { echo "no release to roll back to (${TARGET:-none})" >&2; ls -1t "$BASE/releases" >&2; exit 1; }
+(cd "$TARGET" && sha256sum --quiet -c SHA256SUMS)
+
+CUR=$(readlink -f "$BASE/current")
+ln -sfn "$TARGET" "$BASE/current.new" && mv -T "$BASE/current.new" "$BASE/current"
+ln -sfn "$CUR" "$BASE/previous.new" && mv -T "$BASE/previous.new" "$BASE/previous"
+echo "current -> $TARGET (previous: $CUR)"
+systemctl restart distroproof-agent.service
+sleep 3
+systemctl is-active distroproof-agent.service
+"$BASE/current/distroproof-agent" version

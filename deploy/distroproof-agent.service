@@ -1,0 +1,56 @@
+[Unit]
+Description=Distroproof agent
+Documentation=https://github.com/Distroproof/agent
+After=network-online.target docker.service distroproof-firewall.service
+Wants=network-online.target
+Requires=docker.service distroproof-firewall.service
+
+[Service]
+Type=simple
+User=distroproof-agent
+Group=distroproof-agent
+SupplementaryGroups=docker
+ExecStart=/opt/distroproof-agent/current/distroproof-agent --config /etc/distroproof-agent/config.toml run
+Restart=on-failure
+RestartSec=5
+# SIGTERM: stop claiming, let tests finish for shutdown_grace_seconds (60),
+# then stop them and report them (report_on_shutdown, 30 s). Keep this
+# above grace + report window.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=150
+Environment=DOCKER_CONFIG=/var/lib/distroproof-agent/.docker
+Environment=RUST_LOG=info
+StateDirectory=distroproof-agent
+StateDirectoryMode=0700
+UMask=0077
+
+# Hardening. Docker access (group docker) is the one big privilege the
+# service needs; everything else is closed.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/distroproof-agent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,184 @@
+//! Sandbox backends: where a target's clean system comes from. Docker now;
+//! a Firecracker microVM backend later implements the same two traits, so
+//! the pipeline and worker do not change.
+//!
+//! Contract for implementations:
+//! - `create` returns a running system whose /dp holds exactly the files of
+//!   the given host directory; nothing from the host is mounted.
+//! - `exec` runs argv as root with the given env and workdir, stdin closed,
+//!   stderr and stdout captured (bounded), and enforces the timeout by
+//!   stopping the whole system. Err is only for backend failures.
+//! - every system is labelled with its target id, so `cleanup_target` and
+//!   `janitor` can always find leftovers.
+
+use std::path::Path;
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+pub mod capture;
+pub mod docker;
+pub mod fake;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
+    #[error("{command} failed: {detail}")]
+    Command { command: String, detail: String },
+    #[error("{command} did not finish within {seconds}s")]
+    Timeout { command: String, seconds: u64 },
+    #[error("could not run {command}: {source}")]
+    Spawn {
+        command: String,
+        source: std::io::Error,
+    },
+}
+
+/// What to start for one target.
+#[derive(Debug, Clone)]
+pub struct SandboxSpec {
+    pub target_id: u64,
+    pub image: String,
+}
+
+/// The exact image a test used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub reference: String,
+    /// Local image id (sha256:...).
+    pub id: String,
+    /// Registry digest (name@sha256:...), when known.
+    pub digest: Option<String>,
+}
+
+impl ImageInfo {
+    pub fn describe(&self) -> String {
+        match &self.digest {
+            Some(d) => d.clone(),
+            None => format!("{} ({})", self.reference, self.id),
+        }
+    }
+}
+
+/// One command run inside a sandbox. User-controlled values go in `env`
+/// or as extra argv entries, never into the script text.
+#[derive(Debug, Clone)]
+pub struct ExecRequest {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub workdir: Option<String>,
+    pub timeout: Duration,
+}
+
+impl ExecRequest {
+    /// `/bin/sh -c script argv0 args...` with stderr folded into stdout.
+    pub fn script(script: &str, args: &[&str], timeout: Duration) -> Self {
+        let mut argv = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            format!("exec 2>&1\n{script}"),
+            "distroproof".into(),
+        ];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        Self {
+            argv,
+            env: Vec::new(),
+            workdir: None,
+            timeout,
+        }
+    }
+
+    pub fn env(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.env.push((key.to_string(), value.into()));
+        self
+    }
+
+    pub fn workdir(mut self, dir: impl Into<String>) -> Self {
+        self.workdir = Some(dir.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecOutput {
+    /// None when the process was stopped by the timeout or killed.
+    pub exit_code: Option<i32>,
+    /// Combined output, head and tail kept when it is very long.
+    pub output: String,
+    pub timed_out: bool,
+    pub duration: Duration,
+}
+
+impl ExecOutput {
+    pub fn ok(&self) -> bool {
+        self.exit_code == Some(0)
+    }
+}
+
+#[async_trait]
+pub trait Backend: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// Check the backend works and create what tests need (networks).
+    async fn ready(&self) -> Result<(), SandboxError>;
+
+    /// Make sure the image is available (pull when missing) and say exactly
+    /// which one it is.
+    async fn ensure_image(&self, image: &str) -> Result<ImageInfo, SandboxError>;
+
+    /// Images present locally (for the doctor).
+    async fn has_image(&self, image: &str) -> Result<Option<ImageInfo>, SandboxError>;
+
+    /// Create and start a clean system with `host_dir`'s contents at /dp.
+    async fn create(
+        &self,
+        spec: &SandboxSpec,
+        host_dir: &Path,
+    ) -> Result<Box<dyn Sandbox>, SandboxError>;
+
+    /// Remove whatever is left of one target (after cancellation or a
+    /// panic).
+    async fn cleanup_target(&self, target_id: u64);
+
+    /// Remove every leftover system of this runner. Returns how many.
+    async fn janitor(&self) -> Result<usize, SandboxError>;
+
+    /// Daily upkeep: refresh images, prune what is unused.
+    async fn maintain(&self, images: &[String]) -> Result<(), SandboxError>;
+}
+
+#[async_trait]
+pub trait Sandbox: Send + Sync {
+    fn id(&self) -> &str;
+
+    /// Run a command; see the module docs.
+    async fn exec(&self, req: ExecRequest) -> Result<ExecOutput, SandboxError>;
+
+    /// Read a regular file, at most `max` bytes. Ok(None) when it does not
+    /// exist, is not a regular file or is too large.
+    async fn read_file(&self, path: &str, max: u64) -> Result<Option<Vec<u8>>, SandboxError>;
+
+    /// Bytes the test has written to the system's own filesystem, when the
+    /// backend can tell (the runtime guard stops a test over the limit).
+    async fn disk_usage(&self) -> Result<Option<u64>, SandboxError> {
+        Ok(None)
+    }
+
+    /// CPU use of everything in the system right now, in percent of one
+    /// CPU, when the backend can tell.
+    async fn cpu_percent(&self) -> Result<Option<f64>, SandboxError> {
+        Ok(None)
+    }
+
+    /// Processes running in the system, as text (for abuse reports).
+    async fn processes(&self) -> String {
+        String::new()
+    }
+
+    /// Stop every process in the system at once. A running `exec` returns
+    /// soon after. Never fails.
+    async fn kill(&self) {}
+
+    /// Stop and delete the system. Never fails; problems are logged and the
+    /// janitor catches what is left.
+    async fn destroy(&self);
+}

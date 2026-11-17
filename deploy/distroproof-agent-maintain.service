@@ -1,0 +1,19 @@
+[Unit]
+Description=Distroproof agent maintenance (pull images, prune)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=distroproof-agent
+Group=distroproof-agent
+SupplementaryGroups=docker
+Environment=DOCKER_CONFIG=/var/lib/distroproof-agent/.docker
+ExecStart=/opt/distroproof-agent/current/distroproof-agent --config /etc/distroproof-agent/config.toml maintain
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/distroproof-agent
+ProtectHome=yes
+PrivateTmp=yes

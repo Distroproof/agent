@@ -1,0 +1,193 @@
+# Distroproof agent
+
+The agent runs [Distroproof](https://distroproof.com) package tests. It
+claims a test from the Distroproof panel, starts a fresh, locked-down
+container of the requested Linux system, runs the steps the panel sends,
+and reports what happened: exit codes, output, timings, and facts about the
+programs involved (ELF headers, `#!` lines). The panel turns those facts
+into the report users read.
+
+The agent has no opinion about packages or distributions. It does not know
+how to install a `.deb`, which mirror a release needs, or why a program
+fails to start. It runs what the server says and reports what happened.
+
+```
+                 HTTPS (agent token)                                  docker CLI
+  panel  <──────────────────────────────>  distroproof-agent  ──────────────────>  dockerd (userns-remap)
+  /api/runner/v2                                │                                       │
+   ping, claim (+ plan), package,               │                                ┌──────┴───────┐
+   result (facts)                               │                                │ dp-t<id>-xxx │  one container per test,
+                                                │                                │ ubuntu:24.04 │  on bridge dp0
+                                                │                                └──────────────┘
+                                                │                     DOCKER-USER -> DISTROPROOF-EGRESS
+                                                │                     (no private/metadata/host/SMTP)
+  /var/lib/distroproof-agent/inflight  <────────┘  journal of held tests (crash recovery)
+  127.0.0.1:9187  /healthz /metrics                telemetry
+```
+
+## How a test runs
+
+1. **Claim.** While a slot is free (`concurrency`) and the machine has
+   enough free disk and memory, the agent asks the panel for work with its
+   version and the plan schema it speaks. The panel answers `204`
+   (nothing to do), `426` (this agent is too old, with a message) or a
+   claim: the target, the package (size, SHA-256, download URL) and the
+   **plan**.
+2. **Checks.** The claim must validate: the download URL must be on the
+   panel's API (so the token never goes elsewhere), the image must be the
+   one configured for that system (the panel cannot make the agent run
+   other images), and the plan must be well formed (safe file name,
+   environment names, schema).
+3. **Journal.** The test id is written to disk before any work and removed
+   only after the panel accepted the result. Tests left over after a crash
+   are reported at the next start.
+4. **Download**, streamed to disk with the size limit enforced and the
+   SHA-256 checked.
+5. **Stage.** The package goes into an empty directory that becomes `/dp`
+   in the container. If the plan says so, an archive (tar in any
+   compression, or zip) is **checked and rewritten on the host** first:
+   format from magic bytes, no absolute paths, no `..`, nothing written
+   through a symlink, hard links only to earlier files, no device files,
+   no encrypted zip members, limits on unpacked size and entry count; what
+   passes becomes one plain tar. Only pure-Rust decoders read untrusted
+   input. A refused archive is reported and no container starts.
+6. **Container.** `docker create` with the limits below, `docker cp` of
+   `/dp` (no host mounts), `docker start`.
+7. **Steps.** Each step of the plan is a POSIX shell script with
+   arguments, environment, a working directory and a time limit, run as
+   root through `docker exec` with stdin closed and output captured (head
+   and tail kept). A step says what happens on a timeout or a non-zero
+   exit (stop, continue, or collect file facts and stop) and which marker
+   lines to capture into variables that later steps receive as
+   environment. Values never get pasted into script text. All steps share
+   the claim's time limit.
+8. **Runtime guard.** While guarded steps run, the agent checks the
+   container's disk use and its `/proc/net/tcp` for sockets to crypto-mining
+   pool ports (which the firewall drops). Either stops the container.
+9. **File facts.** When the plan asks for it after a failure, the agent
+   runs the plan's candidate script, copies those files out (`docker cp`),
+   reads ELF headers (machine, loader, newest glibc / libstdc++ symbol
+   versions) or `#!` lines, and checks whether the loader or interpreter
+   exists in the container.
+10. **CPU check.** After the steps, two CPU readings a few seconds apart;
+    if both are high, the process list is reported.
+11. **Report.** The facts go to the panel as JSON (schema in
+    `protocol/`), retried with backoff; the panel answers with the verdict
+    it made. The container is removed.
+
+The wire types are in [`protocol/`](protocol/src/lib.rs): `Plan` (what the
+panel sends) and `Facts` (what the agent reports).
+
+## Security model
+
+The agent runs untrusted code. Containers share the host's kernel, so the
+host must be a machine dedicated to testing. What is in place:
+
+- **userns-remap** (`deploy/docker-daemon.json`): root in a container is an
+  unprivileged uid on the host. Default seccomp and AppArmor profiles,
+  `no-new-privileges`, no `--privileged`, no host mounts, no Docker socket,
+  no host PID/IPC/network namespaces.
+- **Capabilities**: Docker's default set minus `NET_RAW`, `MKNOD` and
+  `AUDIT_WRITE` (package managers need the others; inside the user
+  namespace they do not apply to the host).
+- **Limits** per container (config `[limits]`): memory and swap, CPUs,
+  pids, open files, a tmpfs `/tmp`, the claim's time limit, and a disk-use
+  limit enforced by the runtime guard.
+- **Network**: an own bridge (`dp0`, no inter-container traffic) and
+  `deploy/distroproof-firewall`, applied by a systemd unit whenever Docker
+  starts: drops private, CGNAT, loopback, link-local (cloud metadata) and
+  reserved ranges and the host's own addresses; rejects outbound SMTP;
+  drops mining-pool ports; rate-limits new connections per container;
+  drops traffic to the host and IPv6. `distroproof-agent doctor` probes it
+  from a real container. Public egress stays open on purpose: install
+  scripts download from anywhere.
+- **The agent process**: its own user, in group `docker` (root-equivalent;
+  the one large privilege), under systemd sandboxing (`ProtectSystem=strict`,
+  `NoNewPrivileges`, no capabilities, syscall filter; see
+  `deploy/distroproof-agent.service`). The token file must be mode 600 and
+  owned by the service user or root, or the agent refuses to start. The
+  token is never logged.
+- **Trust in the panel**: the agent runs the scripts the panel sends, inside
+  the container only. The panel cannot choose images outside the config,
+  cannot make the agent write outside its work directory (file names are
+  checked) and cannot send the token to another host.
+- **Supply chain**: `Cargo.lock` committed, `--locked` builds, rustls only.
+
+Report security problems as described in [SECURITY.md](SECURITY.md).
+
+## Requirements
+
+- Linux x86_64 (Ubuntu 24.04 is what we run), a dedicated machine or VM.
+- Docker CE with `deploy/docker-daemon.json` as `/etc/docker/daemon.json`
+  (userns-remap, no-new-privileges, a Docker Hub pull mirror).
+- `iptables` (for the firewall unit) and systemd.
+- Rust (stable) to build.
+- An agent token from the Distroproof panel.
+
+## Build
+
+```sh
+cargo build --release --locked -p distroproof-agent
+./target/release/distroproof-agent version
+```
+
+## Install and run
+
+`deploy/distroproof-agent-deploy` installs a pinned commit of this
+repository: it builds it, installs the binary into
+`/opt/distroproof-agent/releases/<sha>` with a verified `SHA256SUMS`,
+installs the systemd units, the firewall and the service user, writes a
+default config if there is none, runs `doctor`, switches
+`/opt/distroproof-agent/current` atomically (keeping the previous release)
+and restarts the service.
+
+```sh
+sudo deploy/distroproof-agent-deploy            # first time, from a checkout
+sudoedit /etc/distroproof-agent/config.toml     # api_url, name, [distros]
+sudo install -m 600 -o distroproof-agent /dev/stdin /etc/distroproof-agent/token   # paste the token, then Ctrl-D
+sudo distroproof-agent doctor
+sudo systemctl restart distroproof-agent
+
+sudo distroproof-agent-deploy v0.1.0            # later: a tag or commit
+sudo distroproof-agent-rollback                 # back to the previous release
+```
+
+Configuration reference with defaults: `deploy/config.example.toml`.
+`[distros]` maps the panel's system keys to images; only those images run.
+
+## Operate
+
+```sh
+distroproof-agent doctor              # token, panel API, Docker, isolation, images, firewall, egress, disk, memory
+journalctl -u distroproof-agent -f -o cat      # JSON lines
+curl -s 127.0.0.1:9187/healthz; curl -s 127.0.0.1:9187/metrics
+distroproof-agent maintain            # pull configured images, prune (daily timer does this)
+distroproof-agent janitor             # remove leftover test containers
+distroproof-agent exec --plan plan.json --file pkg.deb --image ubuntu:24.04   # run a plan locally, print the facts
+```
+
+On stop the agent claims nothing new, lets running tests finish for
+`shutdown_grace_seconds`, then stops them and reports them.
+
+## Self-hosted agents
+
+Today the agent runs on Distroproof's own machines. Self-hosted agents
+(your hardware or Kubernetes cluster, tests that never leave your network)
+are coming: the agent API already models team-scoped agent tokens.
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+`tests/worker_integration.rs` runs the whole service against a mock panel
+and a scripted fake backend: claim, download, steps, facts, idle polling,
+409, 422, 426, retries, checksum mismatch, graceful and forced shutdown,
+crash recovery, panic isolation, wrong image.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

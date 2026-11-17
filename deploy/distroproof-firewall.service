@@ -1,0 +1,14 @@
+[Unit]
+Description=Distroproof test egress filter (DOCKER-USER)
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/distroproof-agent/distroproof-firewall apply
+ExecStop=/usr/local/lib/distroproof-agent/distroproof-firewall remove
+
+[Install]
+WantedBy=multi-user.target docker.service

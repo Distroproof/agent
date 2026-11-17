@@ -1,0 +1,86 @@
+#!/bin/bash
+# Egress filter for test containers. Test traffic enters DOCKER-USER from
+# the test bridge (and docker0, in case anything lands there) and goes
+# through DISTROPROOF-EGRESS:
+#   - drop private, CGNAT, loopback, link-local (cloud metadata 169.254.169.254),
+#     multicast/reserved ranges and the host's own addresses
+#   - reject outbound SMTP (25, 465, 587, 2525)
+#   - silently drop TCP to crypto-mining pool ports (MINING_PORTS, same list
+#     as src/guard.rs): the connection hangs in SYN_SENT, the agent's guard
+#     sees it in the test's /proc/net/tcp, stops the test and reports it
+#   - rate-limit new TCP connections and non-DNS UDP per test system
+#     (no scanning or flooding from the test network)
+#   - everything else (public internet: package mirrors, downloads) passes
+# Egress is not limited to package mirrors: install scripts and commands
+# legitimately download from anywhere (GitHub releases, vendor CDNs).
+# Traffic from the bridges to the host itself (INPUT) is dropped, and IPv6
+# from the bridges is dropped (the test network has no IPv6).
+#
+# Usage: distroproof-firewall apply|remove|status
+set -euo pipefail
+
+BRIDGES=${DP_BRIDGES:-"dp0 docker0"}
+CHAIN=DISTROPROOF-EGRESS
+BLOCKED_NETS="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4"
+SMTP_PORTS=25,465,587,2525
+MINING_PORTS="3333,3334,3335,3336,3357,4444,5555,5588,6666,7777,10128,10343,14433,14444,15555,17777,18081,20535,20580,45560,45700"
+# Per test system (source address): new TCP connections and UDP packets
+# other than DNS. Generous for package managers and downloads.
+SYN_LIMIT=50/sec
+SYN_BURST=200
+UDP_LIMIT=2000/sec
+UDP_BURST=4000
+
+host_ips() {
+  ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1
+}
+
+unhook() {
+  for b in $BRIDGES; do
+    while iptables -C DOCKER-USER -i "$b" -j "$CHAIN" 2>/dev/null; do iptables -D DOCKER-USER -i "$b" -j "$CHAIN"; done
+    while iptables -C INPUT -i "$b" -j DROP 2>/dev/null; do iptables -D INPUT -i "$b" -j DROP; done
+    if ip6tables -L DOCKER-USER >/dev/null 2>&1; then
+      while ip6tables -C DOCKER-USER -i "$b" -j DROP 2>/dev/null; do ip6tables -D DOCKER-USER -i "$b" -j DROP; done
+    fi
+  done
+}
+
+apply() {
+  # Docker creates DOCKER-USER when it starts.
+  for _ in $(seq 1 30); do iptables -L DOCKER-USER >/dev/null 2>&1 && break; sleep 1; done
+  iptables -N "$CHAIN" 2>/dev/null || true
+  iptables -F "$CHAIN"
+  for net in $BLOCKED_NETS; do iptables -A "$CHAIN" -d "$net" -j DROP; done
+  for ip in $(host_ips); do iptables -A "$CHAIN" -d "$ip" -j DROP; done
+  iptables -A "$CHAIN" -p tcp -m multiport --dports "$SMTP_PORTS" -j REJECT --reject-with tcp-reset
+  # multiport takes at most 15 ports per rule.
+  echo "$MINING_PORTS" | tr ',' '\n' | xargs -n 15 | tr ' ' ',' | while read -r ports; do
+    iptables -A "$CHAIN" -p tcp -m multiport --dports "$ports" -j DROP
+  done
+  iptables -A "$CHAIN" -p tcp --syn -m hashlimit --hashlimit-above "$SYN_LIMIT" --hashlimit-burst "$SYN_BURST" \
+    --hashlimit-mode srcip --hashlimit-name dp_syn -j DROP
+  iptables -A "$CHAIN" -p udp ! --dport 53 -m hashlimit --hashlimit-above "$UDP_LIMIT" --hashlimit-burst "$UDP_BURST" \
+    --hashlimit-mode srcip --hashlimit-name dp_udp -j DROP
+  iptables -A "$CHAIN" -j RETURN
+  unhook
+  for b in $BRIDGES; do
+    iptables -I DOCKER-USER 1 -i "$b" -j "$CHAIN"
+    iptables -I INPUT 1 -i "$b" -j DROP
+    if ip6tables -L DOCKER-USER >/dev/null 2>&1; then ip6tables -I DOCKER-USER 1 -i "$b" -j DROP; fi
+  done
+  echo "distroproof-firewall: applied for bridges: $BRIDGES"
+}
+
+remove() {
+  unhook
+  iptables -F "$CHAIN" 2>/dev/null || true
+  iptables -X "$CHAIN" 2>/dev/null || true
+  echo "distroproof-firewall: removed"
+}
+
+case "${1:-}" in
+  apply) apply ;;
+  remove) remove ;;
+  status) iptables -S DOCKER-USER; iptables -S "$CHAIN"; iptables -S INPUT | grep -E "$(echo "$BRIDGES" | tr ' ' '|')" || true ;;
+  *) echo "usage: $0 apply|remove|status" >&2; exit 2 ;;
+esac

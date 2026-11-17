@@ -1,0 +1,437 @@
+//! Agent configuration, read from /etc/distroproof-agent/config.toml.
+//! Every key except api_url, name and distros has a default; see
+//! deploy/config.example.toml for the reference.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::api::{ApiTimeouts, Backoff, Secret};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("reading {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("parsing config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+    #[error("token file {path} is readable by group or others (mode {mode:o}); run chmod 600")]
+    TokenPermissions { path: PathBuf, mode: u32 },
+    #[error("token file {path} must be owned by root or the agent's user")]
+    TokenOwner { path: PathBuf },
+    #[error("token file {0} is empty")]
+    TokenEmpty(PathBuf),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Base URL of the agent API, e.g. https://app.distroproof.com/api/runner/v2
+    pub api_url: String,
+    /// This agent's name in logs and facts (the panel knows the agent by
+    /// its token).
+    #[serde(alias = "runner_name")]
+    pub name: String,
+    #[serde(default = "default_token_file")]
+    pub token_file: PathBuf,
+    /// Most targets tested at the same time.
+    #[serde(default = "default_concurrency")]
+    pub concurrency: usize,
+    /// Private state: downloads and the in-flight journal.
+    #[serde(default = "default_work_dir")]
+    pub work_dir: PathBuf,
+    /// Filesystem whose free space is guarded (Docker's data root).
+    #[serde(default = "default_docker_root")]
+    pub docker_root: PathBuf,
+    /// Do not claim while less disk than this is free.
+    #[serde(default = "default_min_free_disk_gb")]
+    pub min_free_disk_gb: u64,
+    /// Do not claim while less memory than this (plus one test's limit) is
+    /// available.
+    #[serde(default = "default_min_free_memory_mb")]
+    pub min_free_memory_mb: u64,
+    /// On stop, running tests may continue this long; then they are stopped
+    /// and reported as errors. systemd's TimeoutStopSec must be larger.
+    #[serde(default = "default_shutdown_grace_seconds")]
+    pub shutdown_grace_seconds: u64,
+    /// Docker network for test containers (egress filtered by
+    /// distroproof-firewall) and its Linux bridge name.
+    #[serde(default = "default_network")]
+    pub network: String,
+    #[serde(default = "default_bridge")]
+    pub bridge: String,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub timeouts: Timeouts,
+    #[serde(default)]
+    pub polling: Polling,
+    #[serde(default)]
+    pub telemetry: Telemetry,
+    /// Systems this agent tests: panel system key -> image. A claim must
+    /// name the same image, so the panel cannot make the agent run
+    /// arbitrary images.
+    pub distros: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    pub memory: String,
+    pub memory_swap: String,
+    pub cpus: String,
+    pub pids: u32,
+    pub tmp_size: String,
+    pub nofile: u32,
+    /// Most a test may write to its system's own filesystem; the runtime
+    /// guard stops the test above it (overlay2 on ext4 has no quota).
+    pub disk: String,
+    /// Uploaded archives: most bytes once unpacked, and most entries.
+    pub archive_size: String,
+    pub archive_entries: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            memory: "1536m".into(),
+            memory_swap: "2g".into(),
+            cpus: "1".into(),
+            pids: 512,
+            tmp_size: "1g".into(),
+            nofile: 4096,
+            disk: "8g".into(),
+            archive_size: "1g".into(),
+            archive_entries: 50_000,
+        }
+    }
+}
+
+impl Limits {
+    pub fn disk_bytes(&self) -> u64 {
+        parse_size(&self.disk).unwrap_or(8 << 30)
+    }
+
+    pub fn archive(&self) -> crate::archive::Limits {
+        crate::archive::Limits {
+            max_bytes: parse_size(&self.archive_size).unwrap_or(1 << 30),
+            max_entries: self.archive_entries,
+            ..crate::archive::Limits::default()
+        }
+    }
+}
+
+/// Every timeout, in seconds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Timeouts {
+    pub http_connect: u64,
+    pub http_request: u64,
+    pub download: u64,
+    /// Retry window for a result upload (network/5xx).
+    pub report: u64,
+    /// Retry window for a result upload while shutting down.
+    pub report_on_shutdown: u64,
+    pub image_pull: u64,
+    pub container_start: u64,
+    /// Small helper commands (facts, file inspection).
+    pub helper: u64,
+    pub docker_cli: u64,
+    /// How often the runtime guard checks disk use and network sockets
+    /// while the install and the command run.
+    pub guard: u64,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            http_connect: 15,
+            http_request: 60,
+            download: 600,
+            report: 300,
+            report_on_shutdown: 30,
+            image_pull: 900,
+            container_start: 120,
+            helper: 60,
+            docker_cli: 120,
+            guard: 15,
+        }
+    }
+}
+
+/// Claim polling, in milliseconds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Polling {
+    pub idle_min_ms: u64,
+    pub idle_max_ms: u64,
+    pub error_min_ms: u64,
+    pub error_max_ms: u64,
+    pub retry_base_ms: u64,
+    pub retry_max_ms: u64,
+}
+
+impl Default for Polling {
+    fn default() -> Self {
+        Self {
+            idle_min_ms: 3_000,
+            idle_max_ms: 20_000,
+            error_min_ms: 10_000,
+            error_max_ms: 300_000,
+            retry_base_ms: 2_000,
+            retry_max_ms: 30_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Telemetry {
+    /// "json" (default, for journald and log shipping) or "text".
+    pub log_format: String,
+    /// Health and metrics endpoint; empty disables it. Keep it on loopback.
+    pub listen: String,
+    /// Summary log line every this many seconds (0 = off).
+    pub summary_seconds: u64,
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            log_format: "json".into(),
+            listen: "127.0.0.1:9187".into(),
+            summary_seconds: 900,
+        }
+    }
+}
+
+fn default_token_file() -> PathBuf {
+    PathBuf::from("/etc/distroproof-agent/token")
+}
+fn default_concurrency() -> usize {
+    3
+}
+fn default_work_dir() -> PathBuf {
+    PathBuf::from("/var/lib/distroproof-agent")
+}
+fn default_docker_root() -> PathBuf {
+    PathBuf::from("/var/lib/docker")
+}
+fn default_min_free_disk_gb() -> u64 {
+    10
+}
+fn default_min_free_memory_mb() -> u64 {
+    512
+}
+fn default_shutdown_grace_seconds() -> u64 {
+    60
+}
+fn default_network() -> String {
+    "distroproof-test".into()
+}
+fn default_bridge() -> String {
+    "dp0".into()
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let mut config: Config = toml::from_str(text)?;
+        config.api_url = config.api_url.trim_end_matches('/').to_string();
+        let invalid = |m: &str| Err(ConfigError::Invalid(m.to_string()));
+        if !config.api_url.starts_with("https://") && !config.api_url.starts_with("http://") {
+            return invalid("api_url must be an http(s) URL");
+        }
+        if config.name.trim().is_empty() || config.name.len() > 100 {
+            return invalid("name must be 1 to 100 characters");
+        }
+        if config.concurrency == 0 || config.concurrency > 32 {
+            return invalid("concurrency must be between 1 and 32");
+        }
+        if config.distros.is_empty() {
+            return invalid("distros must list at least one system");
+        }
+        if parse_size(&config.limits.memory).is_none() {
+            return invalid("limits.memory must look like 1536m or 2g");
+        }
+        for (key, value) in [
+            ("limits.disk", &config.limits.disk),
+            ("limits.archive_size", &config.limits.archive_size),
+        ] {
+            if parse_size(value).is_none_or(|b| b < 1 << 20) {
+                return Err(ConfigError::Invalid(format!(
+                    "{key} must look like 8g or 512m"
+                )));
+            }
+        }
+        if config.limits.archive_entries == 0 || config.timeouts.guard == 0 {
+            return invalid("limits.archive_entries and timeouts.guard must be > 0");
+        }
+        if !matches!(config.telemetry.log_format.as_str(), "json" | "text") {
+            return invalid("telemetry.log_format must be json or text");
+        }
+        let p = &config.polling;
+        if p.idle_min_ms == 0 || p.idle_min_ms > p.idle_max_ms || p.error_min_ms > p.error_max_ms {
+            return invalid("polling: min values must be > 0 and <= max values");
+        }
+        Ok(config)
+    }
+
+    /// Read the token, refusing a file that others can read.
+    pub fn token(&self) -> Result<Secret, ConfigError> {
+        let path = &self.token_file;
+        let read_err = |source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        };
+        let meta = std::fs::metadata(path).map_err(read_err)?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(ConfigError::TokenPermissions {
+                path: path.clone(),
+                mode,
+            });
+        }
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        // Root (doctor, deploy) may read the service user's file.
+        if euid != 0 && meta.uid() != 0 && meta.uid() != euid {
+            return Err(ConfigError::TokenOwner { path: path.clone() });
+        }
+        let token = std::fs::read_to_string(path).map_err(read_err)?;
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(ConfigError::TokenEmpty(path.clone()));
+        }
+        Ok(Secret::new(token))
+    }
+
+    pub fn images(&self) -> Vec<String> {
+        let mut images: Vec<String> = self.distros.values().cloned().collect();
+        images.sort();
+        images.dedup();
+        images
+    }
+
+    pub fn api_timeouts(&self) -> ApiTimeouts {
+        let t = &self.timeouts;
+        ApiTimeouts {
+            connect: Duration::from_secs(t.http_connect),
+            request: Duration::from_secs(t.http_request),
+            download: Duration::from_secs(t.download),
+            retry: Backoff {
+                base: Duration::from_millis(self.polling.retry_base_ms),
+                max: Duration::from_millis(self.polling.retry_max_ms),
+                max_elapsed: Duration::from_secs(t.report),
+            },
+        }
+    }
+
+    /// Memory one test may use, in bytes.
+    pub fn test_memory_bytes(&self) -> u64 {
+        parse_size(&self.limits.memory).unwrap_or(1536 << 20)
+    }
+}
+
+/// "1536m", "2g", "512k", "1048576" -> bytes.
+pub fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num, mult) = match s.chars().last()? {
+        'k' => (&s[..s.len() - 1], 1u64 << 10),
+        'm' => (&s[..s.len() - 1], 1 << 20),
+        'g' => (&s[..s.len() - 1], 1 << 30),
+        'b' => (&s[..s.len() - 1], 1),
+        _ => (s.as_str(), 1),
+    };
+    num.parse::<u64>().ok()?.checked_mul(mult)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn parses_the_example_config() {
+        let config = Config::parse(include_str!("../deploy/config.example.toml")).unwrap();
+        assert_eq!(config.concurrency, 2);
+        assert_eq!(config.distros["ubuntu-24.04"], "ubuntu:24.04");
+        assert_eq!(config.limits.pids, 512);
+        assert_eq!(config.timeouts.report, 300);
+        assert!(!config.api_url.ends_with('/'));
+        assert_eq!(config.test_memory_bytes(), 1536 << 20);
+        assert_eq!(config.limits.disk_bytes(), 8 << 30);
+        assert_eq!(config.limits.archive().max_bytes, 1 << 30);
+        assert_eq!(config.limits.archive().max_entries, 50_000);
+        assert_eq!(config.timeouts.guard, 15);
+    }
+
+    #[test]
+    fn minimal_config_gets_defaults() {
+        let c = Config::parse("api_url='https://x/api'\nname='r'\n[distros]\na='b'\n").unwrap();
+        assert_eq!(c.concurrency, 3);
+        assert_eq!(c.telemetry.listen, "127.0.0.1:9187");
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_bad_values() {
+        assert!(
+            Config::parse("api_url='https://x'\nname='r'\nconcurency=2\n[distros]\na='b'\n")
+                .is_err()
+        );
+        assert!(Config::parse("api_url='ftp://x'\nname='r'\n[distros]\na='b'\n").is_err());
+        assert!(
+            Config::parse("api_url='https://x'\nname='r'\nconcurrency=0\n[distros]\na='b'\n")
+                .is_err()
+        );
+        assert!(Config::parse("api_url='https://x'\nname='r'\n[distros]\n").is_err());
+        // Old runner configs still parse their name.
+        assert_eq!(
+            Config::parse("api_url='https://x'\nrunner_name='old'\n[distros]\na='b'\n")
+                .unwrap()
+                .name,
+            "old"
+        );
+    }
+
+    #[test]
+    fn parses_sizes() {
+        assert_eq!(parse_size("1536m"), Some(1536 << 20));
+        assert_eq!(parse_size("2G"), Some(2 << 30));
+        assert_eq!(parse_size("100"), Some(100));
+        assert_eq!(parse_size("lots"), None);
+    }
+
+    #[test]
+    fn refuses_a_readable_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "abc").unwrap();
+        let mut c = Config::parse("api_url='https://x'\nname='r'\n[distros]\na='b'\n").unwrap();
+        c.token_file = path.clone();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            c.token(),
+            Err(ConfigError::TokenPermissions { .. })
+        ));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(c.token().is_ok());
+    }
+}

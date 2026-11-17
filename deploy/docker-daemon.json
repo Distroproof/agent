@@ -1,0 +1,9 @@
+{
+  "userns-remap": "default",
+  "log-driver": "local",
+  "log-opts": { "max-size": "10m", "max-file": "2" },
+  "userland-proxy": false,
+  "live-restore": false,
+  "no-new-privileges": true,
+  "registry-mirrors": ["https://mirror.gcr.io"]
+}

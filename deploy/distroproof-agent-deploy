@@ -1,0 +1,117 @@
+#!/bin/bash
+# Build and install a pinned commit of distroproof-agent on this box.
+#
+#   distroproof-agent-deploy [git-ref]     (default: origin/main)
+#
+# 1. fetch the public repo (DP_AGENT_REPO overrides the URL) and resolve the
+#    ref to a commit
+# 2. cargo build --release --locked at that commit (DP_GIT_SHA embedded)
+# 3. install into /opt/distroproof-agent/releases/<sha>, record and verify
+#    SHA256SUMS, check that `version` reports the same commit
+# 4. install system files (units, firewall, these scripts), service user,
+#    directories and a default config if missing
+# 5. run `doctor`; a FAIL stops the deploy unless DP_DEPLOY_FORCE=1
+# 6. switch /opt/distroproof-agent/current atomically (previous kept),
+#    restart the service (graceful: running tests finish or are reported)
+#    unless DP_DEPLOY_NO_START=1 (install only, service left as it is)
+# 7. keep the 5 newest releases
+# Roll back with distroproof-agent-rollback.
+set -euo pipefail
+umask 022
+
+BASE=/opt/distroproof-agent
+SRC=$BASE/src
+REPO=${DP_AGENT_REPO:-https://github.com/Distroproof/agent.git}
+REF=${1:-origin/main}
+CONF_DIR=/etc/distroproof-agent
+USER_NAME=distroproof-agent
+
+export RUSTUP_HOME=${RUSTUP_HOME:-/opt/rust/rustup} CARGO_HOME=${CARGO_HOME:-/opt/rust/cargo}
+export PATH=$CARGO_HOME/bin:$PATH
+
+log() { printf '==> %s\n' "$*"; }
+
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+mkdir -p "$BASE/releases"
+
+if [ ! -d "$SRC/.git" ]; then
+  log "cloning $REPO"
+  git clone -q "$REPO" "$SRC"
+fi
+git -C "$SRC" remote set-url origin "$REPO"
+git -C "$SRC" fetch -q --prune --tags origin
+SHA=$(git -C "$SRC" rev-parse --verify "${REF}^{commit}")
+SHORT=${SHA:0:12}
+git -C "$SRC" -c advice.detachedHead=false checkout -q --detach "$SHA"
+log "building $SHORT ($(git -C "$SRC" log -1 --format=%s "$SHA"))"
+
+cd "$SRC"
+DP_GIT_SHA=$SHORT cargo build --release --locked --quiet -p distroproof-agent
+
+REL=$BASE/releases/$SHORT
+mkdir -p "$REL"
+SUM=$(sha256sum target/release/distroproof-agent | cut -d' ' -f1)
+install -m 0755 target/release/distroproof-agent "$REL/distroproof-agent"
+echo "$SUM  distroproof-agent" > "$REL/SHA256SUMS"
+(cd "$REL" && sha256sum --quiet -c SHA256SUMS)
+"$REL/distroproof-agent" version | grep -q "($SHORT)" || { echo "version check failed" >&2; exit 1; }
+git -C "$SRC" log -1 --format='%H %cI %s' "$SHA" > "$REL/REVISION"
+log "release $REL verified (sha256 $SUM)"
+
+log "installing system files"
+install -d -m 0755 /usr/local/lib/distroproof-agent
+install -m 0755 deploy/distroproof-firewall /usr/local/lib/distroproof-agent/distroproof-firewall
+install -m 0755 deploy/distroproof-agent-deploy deploy/distroproof-agent-rollback /usr/local/sbin/
+for unit in distroproof-agent.service distroproof-firewall.service distroproof-agent-maintain.service distroproof-agent-maintain.timer; do
+  install -m 0644 "deploy/$unit" "/etc/systemd/system/$unit"
+done
+if ! id "$USER_NAME" >/dev/null 2>&1; then
+  useradd --system --home-dir /var/lib/distroproof-agent --no-create-home --shell /usr/sbin/nologin "$USER_NAME"
+fi
+usermod -aG docker "$USER_NAME"
+install -d -m 0750 -o root -g "$USER_NAME" "$CONF_DIR"
+if [ ! -f "$CONF_DIR/config.toml" ]; then
+  install -m 0640 -o root -g "$USER_NAME" deploy/config.example.toml "$CONF_DIR/config.toml"
+  log "installed default $CONF_DIR/config.toml (edit it, add the token file)"
+fi
+install -d -m 0700 -o "$USER_NAME" -g "$USER_NAME" /var/lib/distroproof-agent
+systemctl daemon-reload
+systemctl enable --quiet distroproof-firewall.service
+systemctl restart distroproof-firewall.service
+
+log "doctor"
+if ! runuser -u "$USER_NAME" -- env DOCKER_CONFIG=/var/lib/distroproof-agent/.docker "$REL/distroproof-agent" --config "$CONF_DIR/config.toml" doctor; then
+  if [ "${DP_DEPLOY_FORCE:-0}" != 1 ]; then
+    echo "doctor failed; not switching (DP_DEPLOY_FORCE=1 to override)" >&2
+    exit 1
+  fi
+  log "doctor failed, continuing because DP_DEPLOY_FORCE=1"
+fi
+
+PREV=""
+[ -L "$BASE/current" ] && PREV=$(readlink -f "$BASE/current")
+ln -sfn "$REL" "$BASE/current.new"
+mv -T "$BASE/current.new" "$BASE/current"
+if [ -n "$PREV" ] && [ "$PREV" != "$REL" ]; then
+  ln -sfn "$PREV" "$BASE/previous.new" && mv -T "$BASE/previous.new" "$BASE/previous"
+fi
+log "current -> $REL${PREV:+ (previous: $PREV)}"
+
+if [ "${DP_DEPLOY_NO_START:-0}" = 1 ]; then
+  log "DP_DEPLOY_NO_START=1: service not started or restarted"
+else
+  systemctl enable --quiet distroproof-agent-maintain.timer distroproof-agent.service
+  systemctl start distroproof-agent-maintain.timer
+  log "restarting distroproof-agent (graceful)"
+  systemctl restart distroproof-agent.service
+  sleep 3
+  systemctl is-active --quiet distroproof-agent.service || { journalctl -u distroproof-agent -n 30 --no-pager; exit 1; }
+fi
+
+# Keep the 5 newest releases, never current or previous.
+keep_current=$(readlink -f "$BASE/current"); keep_prev=""
+[ -L "$BASE/previous" ] && keep_prev=$(readlink -f "$BASE/previous")
+ls -1dt "$BASE"/releases/* | tail -n +6 | while read -r old; do
+  [ "$old" = "$keep_current" ] || [ "$old" = "$keep_prev" ] || rm -rf -- "$old"
+done
+log "deployed $SHORT"
