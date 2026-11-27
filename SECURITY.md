@@ -4,6 +4,9 @@ The agent runs untrusted packages in containers, so we take reports about
 it seriously: container escapes, ways around the egress firewall or the
 resource limits, ways to make the agent run other images or write outside
 its work directory, token leaks, and problems in the archive checks.
+Test systems run under gVisor (`runtime = "runsc"`); an escape from gVisor
+itself is best reported to the gVisor project as well
+(https://gvisor.dev/security).
 
 ## Reporting a vulnerability
 

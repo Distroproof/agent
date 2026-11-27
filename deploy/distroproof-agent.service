@@ -9,7 +9,9 @@ Requires=docker.service distroproof-firewall.service
 Type=simple
 User=distroproof-agent
 Group=distroproof-agent
-SupplementaryGroups=docker
+# systemd-journal: the runtime guard reads the firewall's mining-port log
+# lines (journalctl -k).
+SupplementaryGroups=docker systemd-journal
 ExecStart=/opt/distroproof-agent/current/distroproof-agent --config /etc/distroproof-agent/config.toml run
 Restart=on-failure
 RestartSec=5

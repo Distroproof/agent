@@ -67,6 +67,11 @@ pub struct Config {
     pub network: String,
     #[serde(default = "default_bridge")]
     pub bridge: String,
+    /// OCI runtime for test containers, passed to `docker create
+    /// --runtime` (e.g. "runsc" for gVisor). Unset: Docker's default
+    /// (runc). It must be registered in /etc/docker/daemon.json.
+    #[serde(default)]
+    pub runtime: Option<String>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -281,6 +286,16 @@ impl Config {
         if config.limits.archive_entries == 0 || config.timeouts.guard == 0 {
             return invalid("limits.archive_entries and timeouts.guard must be > 0");
         }
+        if let Some(runtime) = &config.runtime {
+            let ok = !runtime.is_empty()
+                && runtime.len() <= 64
+                && runtime
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if !ok {
+                return invalid("runtime must be a Docker runtime name like runsc");
+            }
+        }
         if !matches!(config.telemetry.log_format.as_str(), "json" | "text") {
             return invalid("telemetry.log_format must be json or text");
         }
@@ -378,6 +393,7 @@ mod tests {
         assert_eq!(config.limits.archive().max_bytes, 1 << 30);
         assert_eq!(config.limits.archive().max_entries, 50_000);
         assert_eq!(config.timeouts.guard, 15);
+        assert_eq!(config.runtime.as_deref(), Some("runsc"));
     }
 
     #[test]
@@ -385,6 +401,20 @@ mod tests {
         let c = Config::parse("api_url='https://x/api'\nname='r'\n[distros]\na='b'\n").unwrap();
         assert_eq!(c.concurrency, 3);
         assert_eq!(c.telemetry.listen, "127.0.0.1:9187");
+        assert_eq!(c.runtime, None);
+    }
+
+    #[test]
+    fn parses_the_runtime() {
+        let base = "api_url='https://x'\nname='r'\n";
+        let c = Config::parse(&format!("{base}runtime='runsc'\n[distros]\na='b'\n")).unwrap();
+        assert_eq!(c.runtime.as_deref(), Some("runsc"));
+        for bad in ["''", "'runsc --debug'", "'../runsc'"] {
+            assert!(
+                Config::parse(&format!("{base}runtime={bad}\n[distros]\na='b'\n")).is_err(),
+                "{bad} accepted"
+            );
+        }
     }
 
     #[test]

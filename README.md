@@ -13,7 +13,7 @@ fails to start. It runs what the server says and reports what happened.
 
 ```
                  HTTPS (agent token)                                  docker CLI
-  panel  <──────────────────────────────>  distroproof-agent  ──────────────────>  dockerd (userns-remap)
+  panel  <──────────────────────────────>  distroproof-agent  ──────────────────>  dockerd (userns-remap, gVisor)
   /api/runner/v2                                │                                       │
    ping, claim (+ plan), package,               │                                ┌──────┴───────┐
    result (facts)                               │                                │ dp-t<id>-xxx │  one container per test,
@@ -62,8 +62,10 @@ fails to start. It runs what the server says and reports what happened.
    environment. Values never get pasted into script text. All steps share
    the claim's time limit.
 8. **Runtime guard.** While guarded steps run, the agent checks the
-   container's disk use and its `/proc/net/tcp` for sockets to crypto-mining
-   pool ports (which the firewall drops). Either stops the container.
+   container's disk use and looks for connections to crypto-mining pool
+   ports (which the firewall drops): in the container's `/proc/net/tcp` and
+   in the firewall's kernel log lines for the container's address (read
+   with `journalctl -k`). Either stops the container.
 9. **File facts.** When the plan asks for it after a failure, the agent
    runs the plan's candidate script, copies those files out (`docker cp`),
    reads ELF headers (machine, loader, newest glibc / libstdc++ symbol
@@ -80,9 +82,15 @@ panel sends) and `Facts` (what the agent reports).
 
 ## Security model
 
-The agent runs untrusted code. Containers share the host's kernel, so the
-host must be a machine dedicated to testing. What is in place:
+The agent runs untrusted code, so the host must be a machine dedicated to
+testing. What is in place:
 
+- **Kernel isolation (gVisor)** with `runtime = "runsc"`: every test
+  system runs in a [gVisor](https://gvisor.dev) sandbox. Its system calls
+  are served by gVisor's user-space kernel (the Sentry), which itself runs
+  under a tight seccomp filter as an unprivileged, user-namespaced host
+  process; the test never talks to the host kernel directly. Without it
+  (runc) containers share the host's kernel and a kernel bug is a way out.
 - **userns-remap** (`deploy/docker-daemon.json`): root in a container is an
   unprivileged uid on the host. Default seccomp and AppArmor profiles,
   `no-new-privileges`, no `--privileged`, no host mounts, no Docker socket,
@@ -101,8 +109,9 @@ host must be a machine dedicated to testing. What is in place:
   drops traffic to the host and IPv6. `distroproof-agent doctor` probes it
   from a real container. Public egress stays open on purpose: install
   scripts download from anywhere.
-- **The agent process**: its own user, in group `docker` (root-equivalent;
-  the one large privilege), under systemd sandboxing (`ProtectSystem=strict`,
+- **The agent process**: its own user, in groups `docker` (root-equivalent;
+  the one large privilege) and `systemd-journal` (to read the firewall's
+  mining-port log lines), under systemd sandboxing (`ProtectSystem=strict`,
   `NoNewPrivileges`, no capabilities, syscall filter; see
   `deploy/distroproof-agent.service`). The token file must be mode 600 and
   owned by the service user or root, or the agent refuses to start. The
@@ -115,11 +124,40 @@ host must be a machine dedicated to testing. What is in place:
 
 Report security problems as described in [SECURITY.md](SECURITY.md).
 
+### Kernel isolation (gVisor)
+
+Install runsc as gVisor's install guide describes
+(https://gvisor.dev/docs/user_guide/install/, the apt repository on
+Debian/Ubuntu), register it with Docker (`deploy/docker-daemon.json` has the
+`runtimes` entry; `sudo systemctl reload docker` picks it up without a
+restart) and set `runtime = "runsc"` in the config. Notes:
+
+- runsc must run with `--overlay2=none`. Its default keeps the container's
+  writable layer inside the sandbox, where `docker cp` (file facts) and
+  `docker inspect --size` (disk guard) cannot see it; `doctor` fails
+  without the flag.
+- It works with userns-remap: the sandbox processes run as the remapped
+  host uid. Docker's default seccomp profile is still enforced, by gVisor
+  inside the sandbox; AppArmor profiles are not used (gVisor confines
+  itself with its own seccomp filter).
+- No `/dev/kvm` is needed: runsc's default platform (systrap) works in
+  ordinary VMs. System calls cost more than under runc, so package
+  installs run somewhat slower.
+- gVisor's `/proc/net/tcp` shows no remote address while a connection is
+  still being set up, so the mining-port check also reads the firewall's
+  kernel log; `docker top` cannot see processes inside gVisor, so the
+  process list of the CPU check is taken inside the system.
+- gVisor implements most, not all, of Linux. Kernel modules, `/dev/fuse`
+  without FUSE support, and some `ioctl`s behave as they would on a host
+  without them; packages that need them fail as they would there.
+
 ## Requirements
 
 - Linux x86_64 (Ubuntu 24.04 is what we run), a dedicated machine or VM.
 - Docker CE with `deploy/docker-daemon.json` as `/etc/docker/daemon.json`
-  (userns-remap, no-new-privileges, a Docker Hub pull mirror).
+  (userns-remap, no-new-privileges, a Docker Hub pull mirror, the gVisor
+  runtime).
+- gVisor's `runsc` (see "Kernel isolation (gVisor)").
 - `iptables` (for the firewall unit) and systemd.
 - Rust (stable) to build.
 - An agent token from the Distroproof panel.
@@ -158,7 +196,7 @@ Configuration reference with defaults: `deploy/config.example.toml`.
 ## Operate
 
 ```sh
-distroproof-agent doctor              # token, panel API, Docker, isolation, images, firewall, egress, disk, memory
+distroproof-agent doctor              # token, panel API, Docker, isolation, runtime, images, firewall, kernel log, egress, disk, memory
 journalctl -u distroproof-agent -f -o cat      # JSON lines
 curl -s 127.0.0.1:9187/healthz; curl -s 127.0.0.1:9187/metrics
 distroproof-agent maintain            # pull configured images, prune (daily timer does this)

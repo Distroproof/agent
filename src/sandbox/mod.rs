@@ -174,6 +174,14 @@ pub trait Sandbox: Send + Sync {
         String::new()
     }
 
+    /// Connections to mining-pool ports that the host's egress firewall
+    /// dropped for this system, as "203.0.113.9:3333 (connecting)". The
+    /// host-side view works whatever the runtime shows inside the system
+    /// (gVisor's /proc/net/tcp has no remote address while connecting).
+    async fn blocked_mining(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Stop every process in the system at once. A running `exec` returns
     /// soon after. Never fails.
     async fn kill(&self) {}

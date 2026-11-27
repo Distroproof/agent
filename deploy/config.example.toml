@@ -24,6 +24,13 @@ shutdown_grace_seconds = 60
 network = "distroproof-test"
 bridge = "dp0"
 
+# OCI runtime for test systems (docker create --runtime). "runsc" runs
+# them under gVisor, so test code never talks to the host kernel; it must be
+# registered in /etc/docker/daemon.json with runtimeArgs ["--overlay2=none"]
+# (see deploy/docker-daemon.json and README "Kernel isolation"). Remove the
+# line to use Docker's default runtime (runc).
+runtime = "runsc"
+
 [limits]
 memory = "1536m"
 memory_swap = "2g"

@@ -64,6 +64,8 @@ pub struct Calls {
 pub struct FakeUsage {
     pub disk: Option<u64>,
     pub cpu: Option<f64>,
+    /// What blocked_mining answers (the host firewall's view).
+    pub blocked: Vec<String>,
 }
 
 pub struct FakeBackend {
@@ -243,6 +245,13 @@ impl Sandbox for FakeSandbox {
 
     async fn cpu_percent(&self) -> Result<Option<f64>, SandboxError> {
         Ok(self.usage.lock().ok().and_then(|u| u.cpu))
+    }
+
+    async fn blocked_mining(&self) -> Vec<String> {
+        self.usage
+            .lock()
+            .map(|u| u.blocked.clone())
+            .unwrap_or_default()
     }
 
     async fn processes(&self) -> String {

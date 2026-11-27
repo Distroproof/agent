@@ -9,6 +9,9 @@
 //! no-new-privileges, a reduced capability set, memory/swap/CPU/pids/nofile
 //! limits, a size-limited /tmp, no host mounts and no Docker socket, on a
 //! dedicated bridge whose egress the distroproof-firewall unit filters.
+//! With `runtime = "runsc"` the container runs under gVisor: its system
+//! calls go to gVisor's user-space kernel instead of the host kernel (see
+//! README "Kernel isolation (gVisor)").
 
 use std::path::Path;
 use std::process::Stdio;
@@ -45,6 +48,7 @@ pub const DROPPED_CAPS: &[&str] = &["NET_RAW", "MKNOD", "AUDIT_WRITE"];
 pub struct DockerBackend {
     network: String,
     bridge: String,
+    runtime: Option<String>,
     limits: Limits,
     timeouts: Timeouts,
 }
@@ -54,6 +58,7 @@ impl DockerBackend {
         Self {
             network: config.network.clone(),
             bridge: config.bridge.clone(),
+            runtime: config.runtime.clone(),
             limits: config.limits.clone(),
             timeouts: config.timeouts.clone(),
         }
@@ -142,7 +147,27 @@ impl Backend for DockerBackend {
         )
         .await?
         .check("docker version")?;
-        tracing::info!(docker = %version.stdout.trim(), "docker backend ready");
+        if let Some(runtime) = &self.runtime {
+            let runtimes = docker(
+                &["info", "--format", "{{json .Runtimes}}"],
+                self.cli_timeout(),
+            )
+            .await?
+            .check("docker info")?;
+            if !runtime_registered(&runtimes.stdout, runtime) {
+                return Err(SandboxError::Command {
+                    command: "docker info".into(),
+                    detail: format!(
+                        "runtime {runtime} is not registered in /etc/docker/daemon.json"
+                    ),
+                });
+            }
+        }
+        tracing::info!(
+            docker = %version.stdout.trim(),
+            runtime = self.runtime.as_deref().unwrap_or("default"),
+            "docker backend ready"
+        );
         self.ensure_network().await
     }
 
@@ -203,16 +228,26 @@ impl Backend for DockerBackend {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let args = create_args(&name, spec, &self.network, &self.limits, created);
+        let args = create_args(
+            &name,
+            spec,
+            &self.network,
+            self.runtime.as_deref(),
+            &self.limits,
+            created,
+        );
         let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
         let start_timeout = Duration::from_secs(self.timeouts.container_start);
         docker(&args_ref, start_timeout)
             .await?
             .check("docker create")?;
 
-        let container = DockerSandbox {
+        let mut container = DockerSandbox {
             name,
             cli_timeout: self.cli_timeout(),
+            own_process_view: self.runtime.as_deref().is_some_and(|r| r != "runc"),
+            ip: None,
+            started: String::new(),
         };
         // Copy the package in before start: nothing from the host is mounted.
         let src = format!("{}/.", host_dir.display());
@@ -221,13 +256,29 @@ impl Backend for DockerBackend {
             docker(&["cp", &src, &dest], start_timeout)
                 .await?
                 .check("docker cp")?;
+            container.started = journal_time(SystemTime::now());
             docker(&["start", &container.name], start_timeout)
                 .await?
-                .check("docker start")
+                .check("docker start")?;
+            docker(
+                &[
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+                    &container.name,
+                ],
+                start_timeout,
+            )
+            .await?
+            .check("docker inspect")
         }
         .await;
         match started {
-            Ok(_) => Ok(Box::new(container)),
+            Ok(out) => {
+                container.ip = out.stdout.split_whitespace().next().map(String::from);
+                Ok(Box::new(container))
+            }
             Err(e) => {
                 container.destroy().await;
                 Err(e)
@@ -340,6 +391,7 @@ pub fn create_args(
     name: &str,
     spec: &SandboxSpec,
     network: &str,
+    runtime: Option<&str>,
     limits: &Limits,
     created: u64,
 ) -> Vec<String> {
@@ -353,6 +405,9 @@ pub fn create_args(
     push("--label", format!("{LABEL_CREATED}={created}"));
     push("--hostname", "distroproof-test".into());
     push("--network", network.into());
+    if let Some(runtime) = runtime {
+        push("--runtime", runtime.into());
+    }
     push("--memory", limits.memory.clone());
     push("--memory-swap", limits.memory_swap.clone());
     push("--cpus", limits.cpus.clone());
@@ -382,6 +437,13 @@ pub fn create_args(
 pub struct DockerSandbox {
     name: String,
     cli_timeout: Duration,
+    /// The runtime keeps its own process table (gVisor), so `docker top`
+    /// cannot see the processes; ask inside the system instead.
+    own_process_view: bool,
+    /// The system's address on the test network.
+    ip: Option<String>,
+    /// When the system started, for journalctl --since.
+    started: String,
 }
 
 #[async_trait]
@@ -548,6 +610,13 @@ impl Sandbox for DockerSandbox {
     }
 
     async fn processes(&self) -> String {
+        if self.own_process_view {
+            let req = ExecRequest::script(PROCESS_LIST, &[], self.cli_timeout);
+            return match self.exec(req).await {
+                Ok(out) => out.output.chars().take(4000).collect(),
+                Err(e) => format!("(process list failed: {e})"),
+            };
+        }
         match docker(
             &["top", &self.name, "-eo", "pid,pcpu,etime,args"],
             self.cli_timeout,
@@ -557,6 +626,36 @@ impl Sandbox for DockerSandbox {
             Ok(out) if out.status == 0 => out.stdout.chars().take(4000).collect(),
             Ok(out) => format!("(docker top failed: {})", out.stderr.trim()),
             Err(e) => format!("(docker top failed: {e})"),
+        }
+    }
+
+    async fn blocked_mining(&self) -> Vec<String> {
+        let Some(ip) = &self.ip else {
+            return Vec::new();
+        };
+        let since = format!("@{}", self.started);
+        let out = cli(
+            "journalctl",
+            &[
+                "-k",
+                "-q",
+                "--no-pager",
+                "-o",
+                "cat",
+                "--since",
+                &since,
+                "--grep",
+                crate::guard::MINING_LOG_PREFIX,
+            ],
+            self.cli_timeout,
+        )
+        .await;
+        match out {
+            Ok(out) => crate::guard::mining_log_hits(&out.stdout, ip),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the firewall's kernel log failed");
+                Vec::new()
+            }
         }
     }
 
@@ -574,6 +673,31 @@ impl Sandbox for DockerSandbox {
             tracing::warn!(container = %self.name, error = %e, "container removal failed; the janitor will retry");
         }
     }
+}
+
+/// Process list from inside the system: `ps` when the image has it, else
+/// /proc (shell builtins only).
+const PROCESS_LIST: &str = r#"ps -eo pid,pcpu,etime,args 2>/dev/null && exit 0
+echo "PID COMMAND"
+for d in /proc/[0-9]*; do
+  [ -r "$d/comm" ] || continue
+  read -r c < "$d/comm" || continue
+  echo "${d#/proc/} $c"
+done
+true
+"#;
+
+/// Whether `docker info --format '{{json .Runtimes}}'` lists `name`.
+pub fn runtime_registered(runtimes_json: &str, name: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(runtimes_json.trim())
+        .is_ok_and(|m| m.contains_key(name))
+}
+
+/// Seconds since the epoch with microseconds, as journalctl --since @…
+/// takes it.
+fn journal_time(t: SystemTime) -> String {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    format!("{}.{:06}", d.as_secs(), d.subsec_micros())
 }
 
 /// "97.53%" -> 97.53
@@ -625,8 +749,17 @@ impl CliOutput {
 
 /// Run a docker CLI command to completion with a timeout.
 pub async fn docker(args: &[&str], timeout: Duration) -> Result<CliOutput, SandboxError> {
-    let command = format!("docker {}", args.first().copied().unwrap_or(""));
-    let child = Command::new("docker")
+    cli("docker", args, timeout).await
+}
+
+/// Run a host command with a timeout and collect its output.
+pub async fn cli(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<CliOutput, SandboxError> {
+    let command = format!("{program} {}", args.first().copied().unwrap_or(""));
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -661,6 +794,7 @@ mod tests {
             "dp-t42-abc",
             &spec,
             "distroproof-test",
+            None,
             &Limits::default(),
             7,
         );
@@ -701,6 +835,42 @@ mod tests {
             assert!(!joined.contains(forbidden), "{forbidden} in {joined}");
         }
         assert!(joined.ends_with("ubuntu:24.04 -f /dev/null"));
+        assert!(!joined.contains("--runtime"));
+    }
+
+    #[test]
+    fn the_configured_runtime_is_used() {
+        let spec = SandboxSpec {
+            target_id: 42,
+            image: "ubuntu:24.04".into(),
+        };
+        let args = create_args(
+            "dp-t42-abc",
+            &spec,
+            "distroproof-test",
+            Some("runsc"),
+            &Limits::default(),
+            7,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("--runtime runsc"), "{joined}");
+        assert!(joined.contains("--security-opt no-new-privileges"));
+        assert!(joined.ends_with("ubuntu:24.04 -f /dev/null"));
+    }
+
+    #[test]
+    fn finds_registered_runtimes() {
+        let info = r#"{"io.containerd.runc.v2":{"path":"runc"},"runc":{"path":"runc"},"runsc":{"path":"/usr/bin/runsc","runtimeArgs":["--overlay2=none"]}}"#;
+        assert!(runtime_registered(info, "runsc"));
+        assert!(runtime_registered(&format!("{info}\n"), "runc"));
+        assert!(!runtime_registered(info, "kata"));
+        assert!(!runtime_registered("garbage", "runsc"));
+    }
+
+    #[test]
+    fn journal_times_have_microseconds() {
+        let t = UNIX_EPOCH + Duration::from_micros(1_700_000_000_000_042);
+        assert_eq!(journal_time(t), "1700000000.000042");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::api::{ApiClient, ApiError};
 use crate::config::Config;
-use crate::sandbox::docker::{docker, DockerBackend};
+use crate::sandbox::docker::{cli, docker, DockerBackend};
 use crate::sandbox::Backend;
 use crate::worker::{available_memory, free_disk};
 
@@ -129,6 +129,7 @@ pub async fn run(config: &Config) -> Vec<Check> {
         }
         Err(e) => checks.push(check("docker isolation", Status::Warn, e.to_string())),
     }
+    checks.push(runtime(config, t).await);
 
     // Images.
     let mut missing = Vec::new();
@@ -183,13 +184,15 @@ pub async fn run(config: &Config) -> Vec<Check> {
                 .any(|l| l.contains("-j DROP") && l.contains(&p.to_string()))
         });
         let limited = chain.contains("dp_syn") && chain.contains("dp_udp");
+        let logged = chain.contains(crate::guard::MINING_LOG_PREFIX.trim());
+        let ok = mining && limited && logged;
         checks.push(check(
             "abuse rules",
-            if mining && limited { Status::Ok } else { Status::Fail },
-            if mining && limited {
-                "mining-pool ports dropped; new TCP connections and UDP rate-limited".to_string()
+            if ok { Status::Ok } else { Status::Fail },
+            if ok {
+                "mining-pool ports logged and dropped; new TCP connections and UDP rate-limited".to_string()
             } else {
-                "DISTROPROOF-EGRESS lacks the mining-port or rate-limit rules: systemctl restart distroproof-firewall".to_string()
+                "DISTROPROOF-EGRESS lacks the mining-port, log or rate-limit rules: systemctl restart distroproof-firewall".to_string()
             },
         ));
     } else {
@@ -200,9 +203,90 @@ pub async fn run(config: &Config) -> Vec<Check> {
         ));
     }
 
+    checks.push(kernel_log(t).await);
+
     // Egress probes from a real test container.
     checks.push(egress(config, t).await);
     finish(checks, config)
+}
+
+/// The container runtime: gVisor (runsc) keeps test code off the host
+/// kernel. runsc must run with --overlay2=none: with its default in-memory
+/// root overlay, `docker cp` (file inspection) and the disk guard cannot see
+/// what a test writes.
+async fn runtime(config: &Config, t: Duration) -> Check {
+    let Some(name) = &config.runtime else {
+        return check(
+            "container runtime",
+            Status::Warn,
+            "Docker default (runc): test code talks to the host kernel; runtime = \"runsc\" (gVisor) is recommended",
+        );
+    };
+    let info = match docker(&["info", "--format", "{{json .Runtimes}}"], t).await {
+        Ok(out) if out.status == 0 => out.stdout,
+        Ok(out) => {
+            return check(
+                "container runtime",
+                Status::Fail,
+                out.stderr.trim().to_string(),
+            )
+        }
+        Err(e) => return check("container runtime", Status::Fail, e.to_string()),
+    };
+    runtime_check(name, &info)
+}
+
+pub fn runtime_check(name: &str, runtimes_json: &str) -> Check {
+    let runtimes: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(runtimes_json.trim()).unwrap_or_default();
+    let Some(entry) = runtimes.get(name) else {
+        return check(
+            "container runtime",
+            Status::Fail,
+            format!("{name} is not registered in /etc/docker/daemon.json \"runtimes\""),
+        );
+    };
+    let path = entry["path"].as_str().unwrap_or("");
+    let args: Vec<&str> = entry["runtimeArgs"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    if path.ends_with("runsc") {
+        if !args.contains(&"--overlay2=none") {
+            return check(
+                "container runtime",
+                Status::Fail,
+                format!("{name} ({path}) needs runtimeArgs [\"--overlay2=none\"]: with gVisor's root overlay, docker cp and the disk guard cannot see what a test writes"),
+            );
+        }
+        return check(
+            "container runtime",
+            Status::Ok,
+            format!("{name} ({path}, gVisor) with {}", args.join(" ")),
+        );
+    }
+    check("container runtime", Status::Ok, format!("{name} ({path})"))
+}
+
+/// The guard reads the firewall's mining-port log lines with journalctl;
+/// the service user needs the systemd-journal group (see the unit file).
+async fn kernel_log(t: Duration) -> Check {
+    match cli("journalctl", &["-k", "-q", "-n", "1", "--no-pager", "-o", "cat"], t).await {
+        Ok(out) if out.status == 0 && !out.stderr.contains("permission") => check(
+            "kernel log",
+            Status::Ok,
+            "readable with journalctl (mining-port firewall log)",
+        ),
+        Ok(out) => check(
+            "kernel log",
+            Status::Warn,
+            format!(
+                "journalctl -k failed ({}); the guard then sees mining attempts only in /proc/net/tcp",
+                out.stderr.trim()
+            ),
+        ),
+        Err(e) => check("kernel log", Status::Warn, e.to_string()),
+    }
 }
 
 async fn egress(config: &Config, t: Duration) -> Check {
@@ -255,12 +339,18 @@ async fn egress(config: &Config, t: Duration) -> Check {
         "com.distroproof.agent=1".into(),
         "--cap-drop".into(),
         "NET_RAW".into(),
+    ];
+    if let Some(runtime) = &config.runtime {
+        args.push("--runtime".into());
+        args.push(runtime.clone());
+    }
+    args.extend([
         image,
         "bash".into(),
         "-c".into(),
         PROBE.into(),
         "probe".into(),
-    ];
+    ]);
     for (host, port, _, _) in &probes {
         args.push(host.clone());
         args.push((*port).into());
@@ -370,4 +460,21 @@ pub fn print(checks: &[Check]) -> bool {
         }
     );
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_the_runtime_registration() {
+        let good = r#"{"runc":{"path":"runc"},"runsc":{"path":"/usr/bin/runsc","runtimeArgs":["--overlay2=none"]}}"#;
+        assert_eq!(runtime_check("runsc", good).status, Status::Ok);
+        let overlay = r#"{"runsc":{"path":"/usr/bin/runsc"}}"#;
+        let c = runtime_check("runsc", overlay);
+        assert_eq!(c.status, Status::Fail);
+        assert!(c.detail.contains("--overlay2=none"));
+        assert_eq!(runtime_check("kata", good).status, Status::Fail);
+        assert_eq!(runtime_check("runc", good).status, Status::Ok);
+    }
 }

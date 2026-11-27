@@ -7,6 +7,10 @@
 //!   silently drops TCP to the usual pool ports, so a connection attempt
 //!   hangs in SYN_SENT and shows up in /proc/net/tcp of the test system.
 //!   Seen there: the system is stopped and the attempt reported as abuse.
+//!   The firewall also logs those SYNs to the kernel log (prefix
+//!   MINING_LOG_PREFIX); the agent reads them with journalctl, which also
+//!   works under gVisor, whose /proc/net/tcp shows no remote address for a
+//!   connection that is still connecting.
 //! - CPU after the test: when the steps are done, nothing should still burn
 //!   CPU. Two high readings (threshold from the plan) are reported to the
 //!   panel with the process list.
@@ -19,6 +23,42 @@ pub const MINING_PORTS: &[u16] = &[
     3333, 3334, 3335, 3336, 3357, 4444, 5555, 5588, 6666, 7777, 10128, 10343, 14433, 14444, 15555,
     17777, 18081, 20535, 20580, 45560, 45700,
 ];
+
+/// Kernel log prefix of the firewall's LOG rule for mining-pool SYNs. Must
+/// match MINING_LOG_PREFIX in deploy/distroproof-firewall (a test checks).
+pub const MINING_LOG_PREFIX: &str = "DP-MINING ";
+
+/// Mining-pool connections from `src` in the firewall's kernel log lines
+/// ("DP-MINING IN=dp0 ... SRC=a DST=b ... PROTO=TCP SPT=x DPT=3333 ..."),
+/// as "b:3333 (connecting)": the firewall drops them, so they never get
+/// further.
+pub fn mining_log_hits(log: &str, src: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in log.lines() {
+        if !line.starts_with(MINING_LOG_PREFIX) {
+            continue;
+        }
+        let field = |key: &str| {
+            line.split_whitespace()
+                .find_map(|f| f.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+        };
+        if field("SRC") != Some(src) || field("PROTO") != Some("TCP") {
+            continue;
+        }
+        let (Some(dst), Some(Ok(port))) = (field("DST"), field("DPT").map(str::parse::<u16>))
+        else {
+            continue;
+        };
+        if dst.parse::<Ipv4Addr>().is_err() || !MINING_PORTS.contains(&port) {
+            continue;
+        }
+        let item = format!("{dst}:{port} (connecting)");
+        if !found.contains(&item) {
+            found.push(item);
+        }
+    }
+    found
+}
 
 /// Connections in /proc/net/tcp(6) text to a mining-pool port, as
 /// "203.0.113.9:3333 (connecting)". Listening sockets and other ports are
@@ -83,6 +123,32 @@ mod tests {
         );
         assert!(mining_connections("").is_empty());
         assert!(mining_connections("garbage\n1: x y").is_empty());
+    }
+
+    #[test]
+    fn finds_mining_attempts_in_the_kernel_log() {
+        let log = "DP-MINING IN=dp0 OUT=eth0 PHYSIN=veth1 MAC=f2:d3 SRC=172.18.0.2 DST=1.1.1.1 LEN=60 TOS=0x00 PREC=0x00 TTL=63 ID=0 DF PROTO=TCP SPT=36196 DPT=3333 WINDOW=29184 RES=0x00 SYN URGP=0
+DP-MINING IN=dp0 OUT=eth0 SRC=172.18.0.2 DST=1.1.1.1 LEN=60 PROTO=TCP SPT=36196 DPT=3333 SYN URGP=0
+DP-MINING IN=dp0 OUT=eth0 SRC=172.18.0.3 DST=9.9.9.9 LEN=60 PROTO=TCP SPT=1 DPT=4444 SYN URGP=0
+DP-MINING IN=dp0 OUT=eth0 SRC=172.18.0.2 DST=8.8.8.8 LEN=60 PROTO=TCP SPT=1 DPT=443 SYN URGP=0
+other SRC=172.18.0.2 DST=8.8.4.4 PROTO=TCP DPT=4444
+";
+        assert_eq!(
+            mining_log_hits(log, "172.18.0.2"),
+            vec!["1.1.1.1:3333 (connecting)".to_string()]
+        );
+        assert_eq!(
+            mining_log_hits(log, "172.18.0.3"),
+            vec!["9.9.9.9:4444 (connecting)".to_string()]
+        );
+        assert!(mining_log_hits(log, "172.18.0.20").is_empty());
+        assert!(mining_log_hits("", "172.18.0.2").is_empty());
+    }
+
+    #[test]
+    fn firewall_logs_with_the_same_prefix() {
+        let fw = include_str!("../deploy/distroproof-firewall");
+        assert!(fw.contains(&format!("MINING_LOG_PREFIX=\"{MINING_LOG_PREFIX}\"")));
     }
 
     #[test]

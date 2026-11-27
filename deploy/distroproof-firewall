@@ -7,7 +7,10 @@
 #   - reject outbound SMTP (25, 465, 587, 2525)
 #   - silently drop TCP to crypto-mining pool ports (MINING_PORTS, same list
 #     as src/guard.rs): the connection hangs in SYN_SENT, the agent's guard
-#     sees it in the test's /proc/net/tcp, stops the test and reports it
+#     sees it in the test's /proc/net/tcp or in the kernel log (the SYNs
+#     are logged with MINING_LOG_PREFIX, a few per minute per test system;
+#     gVisor's /proc/net/tcp has no remote address while connecting), stops
+#     the test and reports it
 #   - rate-limit new TCP connections and non-DNS UDP per test system
 #     (no scanning or flooding from the test network)
 #   - everything else (public internet: package mirrors, downloads) passes
@@ -23,6 +26,7 @@ BRIDGES=${DP_BRIDGES:-"dp0 docker0"}
 CHAIN=DISTROPROOF-EGRESS
 BLOCKED_NETS="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4"
 SMTP_PORTS=25,465,587,2525
+MINING_LOG_PREFIX="DP-MINING "
 MINING_PORTS="3333,3334,3335,3336,3357,4444,5555,5588,6666,7777,10128,10343,14433,14444,15555,17777,18081,20535,20580,45560,45700"
 # Per test system (source address): new TCP connections and UDP packets
 # other than DNS. Generous for package managers and downloads.
@@ -55,6 +59,8 @@ apply() {
   iptables -A "$CHAIN" -p tcp -m multiport --dports "$SMTP_PORTS" -j REJECT --reject-with tcp-reset
   # multiport takes at most 15 ports per rule.
   echo "$MINING_PORTS" | tr ',' '\n' | xargs -n 15 | tr ' ' ',' | while read -r ports; do
+    iptables -A "$CHAIN" -p tcp --syn -m multiport --dports "$ports" -m hashlimit --hashlimit-upto 6/min \
+      --hashlimit-burst 6 --hashlimit-mode srcip --hashlimit-name dp_mlog -j LOG --log-prefix "$MINING_LOG_PREFIX" --log-level 4
     iptables -A "$CHAIN" -p tcp -m multiport --dports "$ports" -j DROP
   done
   iptables -A "$CHAIN" -p tcp --syn -m hashlimit --hashlimit-above "$SYN_LIMIT" --hashlimit-burst "$SYN_BURST" \

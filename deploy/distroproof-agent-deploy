@@ -68,7 +68,7 @@ done
 if ! id "$USER_NAME" >/dev/null 2>&1; then
   useradd --system --home-dir /var/lib/distroproof-agent --no-create-home --shell /usr/sbin/nologin "$USER_NAME"
 fi
-usermod -aG docker "$USER_NAME"
+usermod -aG docker,systemd-journal "$USER_NAME"
 install -d -m 0750 -o root -g "$USER_NAME" "$CONF_DIR"
 if [ ! -f "$CONF_DIR/config.toml" ]; then
   install -m 0640 -o root -g "$USER_NAME" deploy/config.example.toml "$CONF_DIR/config.toml"

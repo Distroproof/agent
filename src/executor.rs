@@ -392,13 +392,22 @@ async fn watch(sandbox: &dyn Sandbox, job: &Job, deadline: Instant) -> GuardStop
             }
         }
         let probe = ExecRequest::script(NET_PROBE, &[], remaining(deadline));
-        if let Ok(Ok(out)) = tokio::time::timeout(job.helper_timeout, sandbox.exec(probe)).await {
-            let hits = guard::mining_connections(&out.output);
-            if !hits.is_empty() {
-                return GuardStop::MiningPort {
-                    detail: hits.join(", "),
-                };
+        let mut hits = match tokio::time::timeout(job.helper_timeout, sandbox.exec(probe)).await {
+            Ok(Ok(out)) => guard::mining_connections(&out.output),
+            _ => Vec::new(),
+        };
+        if let Ok(logged) = tokio::time::timeout(job.helper_timeout, sandbox.blocked_mining()).await
+        {
+            for hit in logged {
+                if !hits.contains(&hit) {
+                    hits.push(hit);
+                }
             }
+        }
+        if !hits.is_empty() {
+            return GuardStop::MiningPort {
+                detail: hits.join(", "),
+            };
         }
     }
 }
@@ -740,6 +749,38 @@ mod tests {
         match &facts.steps[0].stopped {
             Some(GuardStop::MiningPort { detail }) => {
                 assert!(detail.contains("203.203.113.9:3333"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guard_reports_mining_attempts_the_firewall_logged() {
+        // gVisor: /proc/net/tcp shows no remote address while connecting,
+        // the host's firewall log does.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeBackend::new(|req| {
+            let script = FakeBackend::script_of(req);
+            if script.contains("/proc/net/tcp") {
+                FakeExec::ok("  sl  local_address rem_address   st\n   6: 020012AC:D5C3 00000000:0000 02 00000000:00000000\n")
+            } else if script.contains("mine") {
+                FakeExec::slow(Duration::from_secs(20))
+            } else {
+                FakeExec::ok("")
+            }
+        });
+        backend.usage.lock().unwrap().blocked = vec!["1.1.1.1:3333 (connecting)".into()];
+        let mut s = step("command", "mine");
+        s.guard = true;
+        let facts = run(
+            &backend,
+            &job(&dir, b"x", plan("t", false, vec![s])),
+            Instant::now(),
+        )
+        .await;
+        match &facts.steps[0].stopped {
+            Some(GuardStop::MiningPort { detail }) => {
+                assert_eq!(detail, "1.1.1.1:3333 (connecting)")
             }
             other => panic!("{other:?}"),
         }
