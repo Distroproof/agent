@@ -37,7 +37,10 @@ fn check(name: &str, status: Status, detail: impl Into<String>) -> Check {
 
 /// Connects to each (host, port) from inside the container and prints
 /// "open HOST PORT" or "closed HOST PORT". Inputs are arguments.
-const PROBE: &str = r#"while [ $# -ge 2 ]; do
+const PROBE: &str = r#"if [ -n "$DP_NAMESERVERS" ]; then
+  for ns in $DP_NAMESERVERS; do echo "nameserver $ns"; done > /etc/resolv.conf
+fi
+while [ $# -ge 2 ]; do
   if timeout 5 bash -c 'exec 3<>/dev/tcp/$0/$1' "$1" "$2" 2>/dev/null; then echo "open $1 $2"; else echo "closed $1 $2"; fi
   shift 2
 done"#;
@@ -343,6 +346,12 @@ async fn egress(config: &Config, t: Duration) -> Check {
     if let Some(runtime) = &config.runtime {
         args.push("--runtime".into());
         args.push(runtime.clone());
+    }
+    // Same name servers as the test systems get (gVisor).
+    let nameservers = DockerBackend::new(config).gvisor_nameservers().join(" ");
+    if !nameservers.is_empty() {
+        args.push("-e".into());
+        args.push(format!("DP_NAMESERVERS={nameservers}"));
     }
     args.extend([
         image,

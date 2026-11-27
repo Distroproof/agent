@@ -143,6 +143,11 @@ restart) and set `runtime = "runsc"` in the config. Notes:
 - No `/dev/kvm` is needed: runsc's default platform (systrap) works in
   ordinary VMs. System calls cost more than under runc, so package
   installs run somewhat slower.
+- gVisor's network stack cannot reach Docker's embedded DNS server
+  (127.0.0.11 lives on the host side of the container's network
+  namespace), so under runsc the agent writes the host's upstream name
+  servers (or config `dns`) into each test system's `/etc/resolv.conf`
+  after start. They must be public addresses: the firewall drops the rest.
 - gVisor's `/proc/net/tcp` shows no remote address while a connection is
   still being set up, so the mining-port check also reads the firewall's
   kernel log; `docker top` cannot see processes inside gVisor, so the

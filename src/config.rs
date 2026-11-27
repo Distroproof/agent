@@ -72,6 +72,12 @@ pub struct Config {
     /// (runc). It must be registered in /etc/docker/daemon.json.
     #[serde(default)]
     pub runtime: Option<String>,
+    /// IPv4 name servers written to each test system's /etc/resolv.conf
+    /// under gVisor, whose own network stack cannot reach Docker's
+    /// embedded DNS (127.0.0.11). Empty: the host's upstream servers
+    /// (/run/systemd/resolve/resolv.conf, else /etc/resolv.conf).
+    #[serde(default)]
+    pub dns: Vec<String>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -296,6 +302,13 @@ impl Config {
                 return invalid("runtime must be a Docker runtime name like runsc");
             }
         }
+        if config
+            .dns
+            .iter()
+            .any(|d| d.parse::<std::net::Ipv4Addr>().is_err())
+        {
+            return invalid("dns must list IPv4 addresses");
+        }
         if !matches!(config.telemetry.log_format.as_str(), "json" | "text") {
             return invalid("telemetry.log_format must be json or text");
         }
@@ -409,6 +422,9 @@ mod tests {
         let base = "api_url='https://x'\nname='r'\n";
         let c = Config::parse(&format!("{base}runtime='runsc'\n[distros]\na='b'\n")).unwrap();
         assert_eq!(c.runtime.as_deref(), Some("runsc"));
+        let c = Config::parse(&format!("{base}dns=['1.1.1.1']\n[distros]\na='b'\n")).unwrap();
+        assert_eq!(c.dns, vec!["1.1.1.1".to_string()]);
+        assert!(Config::parse(&format!("{base}dns=['one.one']\n[distros]\na='b'\n")).is_err());
         for bad in ["''", "'runsc --debug'", "'../runsc'"] {
             assert!(
                 Config::parse(&format!("{base}runtime={bad}\n[distros]\na='b'\n")).is_err(),

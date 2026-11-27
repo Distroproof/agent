@@ -49,6 +49,10 @@ pub struct DockerBackend {
     network: String,
     bridge: String,
     runtime: Option<String>,
+    /// gVisor: its own network stack and process table (see DockerSandbox).
+    gvisor: bool,
+    /// Written to /etc/resolv.conf under gVisor.
+    nameservers: Vec<String>,
     limits: Limits,
     timeouts: Timeouts,
 }
@@ -59,8 +63,24 @@ impl DockerBackend {
             network: config.network.clone(),
             bridge: config.bridge.clone(),
             runtime: config.runtime.clone(),
+            gvisor: config.runtime.as_deref() == Some(GVISOR_RUNTIME),
+            nameservers: if config.dns.is_empty() {
+                host_nameservers()
+            } else {
+                config.dns.clone()
+            },
             limits: config.limits.clone(),
             timeouts: config.timeouts.clone(),
+        }
+    }
+
+    /// Name servers the test systems get under gVisor (empty under runc:
+    /// Docker's embedded DNS serves them).
+    pub fn gvisor_nameservers(&self) -> &[String] {
+        if self.gvisor {
+            &self.nameservers
+        } else {
+            &[]
         }
     }
 
@@ -245,7 +265,7 @@ impl Backend for DockerBackend {
         let mut container = DockerSandbox {
             name,
             cli_timeout: self.cli_timeout(),
-            own_process_view: self.runtime.as_deref().is_some_and(|r| r != "runc"),
+            own_process_view: self.gvisor,
             ip: None,
             started: String::new(),
         };
@@ -260,6 +280,11 @@ impl Backend for DockerBackend {
             docker(&["start", &container.name], start_timeout)
                 .await?
                 .check("docker start")?;
+            if self.gvisor {
+                container
+                    .set_nameservers(&self.nameservers, start_timeout)
+                    .await?;
+            }
             docker(
                 &[
                     "container",
@@ -444,6 +469,36 @@ pub struct DockerSandbox {
     ip: Option<String>,
     /// When the system started, for journalctl --since.
     started: String,
+}
+
+impl DockerSandbox {
+    /// gVisor's network stack cannot reach Docker's embedded DNS server
+    /// (127.0.0.11 is served from the host side of the container's network
+    /// namespace), so point the system at the upstream servers directly.
+    async fn set_nameservers(
+        &self,
+        nameservers: &[String],
+        timeout: Duration,
+    ) -> Result<(), SandboxError> {
+        if nameservers.is_empty() {
+            return Err(SandboxError::Command {
+                command: "resolv.conf".into(),
+                detail: "no IPv4 name servers on the host; set dns in the config".into(),
+            });
+        }
+        let args: Vec<&str> = nameservers.iter().map(String::as_str).collect();
+        let out = self
+            .exec(ExecRequest::script(WRITE_RESOLV_CONF, &args, timeout))
+            .await?;
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(SandboxError::Command {
+                command: "resolv.conf".into(),
+                detail: format!("could not write /etc/resolv.conf: {}", out.output.trim()),
+            })
+        }
+    }
 }
 
 #[async_trait]
@@ -675,6 +730,36 @@ impl Sandbox for DockerSandbox {
     }
 }
 
+/// The name the gVisor runtime is registered under in daemon.json.
+pub const GVISOR_RUNTIME: &str = "runsc";
+
+/// The host's upstream IPv4 name servers (what Docker's embedded DNS
+/// forwards to), loopback excluded.
+fn host_nameservers() -> Vec<String> {
+    ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"]
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .map(|text| nameservers_in(&text))
+        .find(|n| !n.is_empty())
+        .unwrap_or_default()
+}
+
+/// IPv4 `nameserver` lines of a resolv.conf, loopback excluded, at most 3.
+pub fn nameservers_in(resolv_conf: &str) -> Vec<String> {
+    resolv_conf
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+        .filter_map(|v| v.trim().parse::<std::net::Ipv4Addr>().ok())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .map(|ip| ip.to_string())
+        .take(3)
+        .collect()
+}
+
+/// Writes /etc/resolv.conf: one `nameserver` line per argument.
+const WRITE_RESOLV_CONF: &str = r#"{ for ns in "$@"; do echo "nameserver $ns"; done; } > /etc/resolv.conf
+"#;
+
 /// Process list from inside the system: `ps` when the image has it, else
 /// /proc (shell builtins only).
 const PROCESS_LIST: &str = r#"ps -eo pid,pcpu,etime,args 2>/dev/null && exit 0
@@ -865,6 +950,13 @@ mod tests {
         assert!(runtime_registered(&format!("{info}\n"), "runc"));
         assert!(!runtime_registered(info, "kata"));
         assert!(!runtime_registered("garbage", "runsc"));
+    }
+
+    #[test]
+    fn reads_upstream_name_servers() {
+        let conf = "# generated\nnameserver 127.0.0.53\nnameserver 172.239.142.86\nnameserver 2600:3c00::5\nnameserver 9.9.9.9\nsearch x\n";
+        assert_eq!(nameservers_in(conf), vec!["172.239.142.86", "9.9.9.9"]);
+        assert!(nameservers_in("nameserver 127.0.0.11\n").is_empty());
     }
 
     #[test]

@@ -30,6 +30,10 @@ bridge = "dp0"
 # (see deploy/docker-daemon.json and README "Kernel isolation"). Remove the
 # line to use Docker's default runtime (runc).
 runtime = "runsc"
+# Under gVisor each test system gets these IPv4 name servers in
+# /etc/resolv.conf (gVisor cannot reach Docker's embedded DNS). Empty: the
+# host's upstream servers (/run/systemd/resolve/resolv.conf).
+# dns = ["1.1.1.1", "9.9.9.9"]
 
 [limits]
 memory = "1536m"
