@@ -136,6 +136,11 @@ restart) and set `runtime = "runsc"` in the config. Notes:
   writable layer inside the sandbox, where `docker cp` (file facts) and
   `docker inspect --size` (disk guard) cannot see it; `doctor` fails
   without the flag.
+- Run it with `--systrap-disable-syscall-patching=true` too: gVisor's
+  systrap platform rewrites `syscall` instructions in running programs for
+  speed, and on some systems that corrupts code (Mageia 9: every
+  `bash -c` dies with SIGSEGV/SIGILL). Without patching we measured no
+  slowdown in a syscall-heavy benchmark; `doctor` warns when it is missing.
 - It works with userns-remap: the sandbox processes run as the remapped
   host uid. Docker's default seccomp profile is still enforced, by gVisor
   inside the sandbox; AppArmor profiles are not used (gVisor confines
@@ -152,9 +157,10 @@ restart) and set `runtime = "runsc"` in the config. Notes:
   still being set up, so the mining-port check also reads the firewall's
   kernel log; `docker top` cannot see processes inside gVisor, so the
   process list of the CPU check is taken inside the system.
-- gVisor implements most, not all, of Linux. Kernel modules, `/dev/fuse`
-  without FUSE support, and some `ioctl`s behave as they would on a host
-  without them; packages that need them fail as they would there.
+- gVisor implements most, not all, of Linux (no kernel modules, some
+  `ioctl`s and `/proc` files differ, setuid bits do not raise privileges).
+  Tests run as root in a container without `/dev/fuse` under either
+  runtime, so AppImages extract themselves as before.
 
 ## Requirements
 

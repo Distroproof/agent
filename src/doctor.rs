@@ -262,6 +262,13 @@ pub fn runtime_check(name: &str, runtimes_json: &str) -> Check {
                 format!("{name} ({path}) needs runtimeArgs [\"--overlay2=none\"]: with gVisor's root overlay, docker cp and the disk guard cannot see what a test writes"),
             );
         }
+        if !args.contains(&"--systrap-disable-syscall-patching=true") {
+            return check(
+                "container runtime",
+                Status::Warn,
+                format!("{name} ({path}) without --systrap-disable-syscall-patching=true: gVisor's syscall patching crashes some systems' programs (Mageia 9 bash)"),
+            );
+        }
         return check(
             "container runtime",
             Status::Ok,
@@ -477,8 +484,10 @@ mod tests {
 
     #[test]
     fn checks_the_runtime_registration() {
-        let good = r#"{"runc":{"path":"runc"},"runsc":{"path":"/usr/bin/runsc","runtimeArgs":["--overlay2=none"]}}"#;
+        let good = r#"{"runc":{"path":"runc"},"runsc":{"path":"/usr/bin/runsc","runtimeArgs":["--overlay2=none","--systrap-disable-syscall-patching=true"]}}"#;
         assert_eq!(runtime_check("runsc", good).status, Status::Ok);
+        let patching = r#"{"runsc":{"path":"/usr/bin/runsc","runtimeArgs":["--overlay2=none"]}}"#;
+        assert_eq!(runtime_check("runsc", patching).status, Status::Warn);
         let overlay = r#"{"runsc":{"path":"/usr/bin/runsc"}}"#;
         let c = runtime_check("runsc", overlay);
         assert_eq!(c.status, Status::Fail);

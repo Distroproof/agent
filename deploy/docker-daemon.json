@@ -7,6 +7,6 @@
   "no-new-privileges": true,
   "registry-mirrors": ["https://mirror.gcr.io"],
   "runtimes": {
-    "runsc": { "path": "/usr/bin/runsc", "runtimeArgs": ["--overlay2=none"] }
+    "runsc": { "path": "/usr/bin/runsc", "runtimeArgs": ["--overlay2=none", "--systrap-disable-syscall-patching=true"] }
   }
 }
