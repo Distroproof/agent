@@ -3,7 +3,7 @@ members = [".", "protocol"]
 
 [package]
 name = "distroproof-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Open-source Distroproof agent: runs Linux package tests in isolated containers and reports raw results"
