@@ -19,7 +19,8 @@ use tracing::Instrument;
 use distroproof_protocol::{AgentInfo, Facts, FailureKind};
 
 use crate::api::{
-    ApiClient, ApiError, Backoff, Claim, ClaimStatus, DownloadError, ReportOutcome, UNKNOWN_STATUS,
+    AgentSelf, ApiClient, ApiError, Backoff, Claim, ClaimStatus, DownloadError, ReportOutcome,
+    UNKNOWN_STATUS,
 };
 use crate::config::{BackendKind, Config};
 use crate::executor::{self, Job};
@@ -250,6 +251,10 @@ async fn dispatch(runner: Arc<Runner>, journal: Journal) {
 
         let docker = runner.config.backend == BackendKind::Docker;
         let status = ClaimStatus {
+            agent: Some(AgentSelf::new(
+                runner.backend.name(),
+                runner.config.concurrency,
+            )),
             capacity: Some(runner.config.concurrency),
             disk_free_bytes: docker
                 .then(|| free_disk(&runner.config.docker_root).ok())

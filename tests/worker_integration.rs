@@ -292,6 +292,16 @@ async fn claims_downloads_tests_and_reports() {
         .unwrap_or_default()
         .starts_with("0."));
     assert_eq!(claim_body["capacity"], 2);
+    assert_eq!(claim_body["agent"]["backend"], "fake");
+    assert_eq!(claim_body["agent"]["capacity"], 2);
+    assert!(claim_body["agent"]["platform"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("linux/"));
+    assert!(claim_body["agent"]["version"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("0."));
     assert_eq!(claim_body["distros"], serde_json::json!(["ubuntu-24.04"]));
     assert!(claims[0].headers.get("authorization").is_some());
     let execs = h

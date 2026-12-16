@@ -267,9 +267,49 @@ pub struct PingAgent {
     pub scope: Option<String>,
 }
 
+/// What the agent says about itself in each claim (`"agent"`): version,
+/// backend, platform and capacity. Optional for the panel; older panels
+/// ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentSelf {
+    pub version: String,
+    /// "docker" or "kubernetes".
+    pub backend: String,
+    /// OCI platform of this build, "linux/amd64" or "linux/arm64".
+    pub platform: String,
+    /// Tests run at the same time (config concurrency).
+    pub capacity: usize,
+}
+
+impl AgentSelf {
+    pub fn new(backend: &str, capacity: usize) -> Self {
+        Self {
+            version: version::VERSION.to_string(),
+            backend: backend.to_string(),
+            platform: platform().to_string(),
+            capacity,
+        }
+    }
+}
+
+/// OCI platform name of the running build.
+pub fn platform() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "linux/amd64",
+        "aarch64" => "linux/arm64",
+        "arm" => "linux/arm",
+        "riscv64" => "linux/riscv64",
+        "s390x" => "linux/s390x",
+        "powerpc64" => "linux/ppc64le",
+        _ => "linux/unknown",
+    }
+}
+
 /// Optional status sent with each claim (shown on the panel's admin page).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ClaimStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentSelf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -626,6 +666,26 @@ mod tests {
         let v = serde_json::to_value(&facts).unwrap();
         assert_eq!(v["schema"], 1);
         assert_eq!(v["failure"]["kind"], "download_mismatch");
+    }
+
+    #[test]
+    fn claim_status_carries_the_agent_object() {
+        let status = ClaimStatus {
+            agent: Some(AgentSelf::new("kubernetes", 2)),
+            capacity: Some(2),
+            ..ClaimStatus::default()
+        };
+        let v = serde_json::to_value(&status).unwrap();
+        assert_eq!(v["agent"]["backend"], "kubernetes");
+        assert_eq!(v["agent"]["capacity"], 2);
+        assert_eq!(v["agent"]["version"], version::VERSION);
+        let platform = v["agent"]["platform"].as_str().unwrap();
+        assert!(platform.starts_with("linux/"), "{platform}");
+        assert_eq!(v["capacity"], 2);
+        assert!(v.get("disk_free_bytes").is_none());
+        // Without it the body is what older agents sent.
+        let v = serde_json::to_value(ClaimStatus::default()).unwrap();
+        assert_eq!(v, serde_json::json!({}));
     }
 
     #[test]
