@@ -90,7 +90,7 @@ summary_seconds = 900
 # backend = "kubernetes" only. The Helm chart fills this in from its values.
 # [kubernetes]
 # namespace = ""                     # empty: the agent's own namespace
-# stage_image = "ghcr.io/distroproof/agent:0.2.1"   # required: the agent's image
+# stage_image = "ghcr.io/distroproof/agent:0.3.0"   # required: the agent's image
 # runtime_class = "gvisor"           # empty: the cluster default
 # image_pull_policy = "Always"       # or IfNotPresent / Never (air-gapped)
 # image_pull_secrets = []
