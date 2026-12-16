@@ -1,0 +1,28 @@
+The Distroproof agent "{{ .Values.agent.name }}" is installed in namespace {{ .Release.Namespace }}.
+Test pods run in namespace {{ include "distroproof-agent.testNamespace" . }}{{ with .Values.tests.runtimeClassName }} with RuntimeClass {{ . }}{{ end }}.
+
+1. Check that the runner turns "online" in Distroproof: Settings > Runners
+   (it shows up within a minute of the agent's first claim).
+
+2. Watch the agent:
+     kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "distroproof-agent.fullname" . }} -f
+
+3. Check everything (API access, RBAC, a real test pod, egress filter):
+     kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "distroproof-agent.fullname" . }} -- distroproof-agent --config /etc/distroproof-agent/config.toml doctor
+
+4. Test pods of this agent:
+     kubectl -n {{ include "distroproof-agent.testNamespace" . }} get pods -l distroproof.com/role=test
+{{- if .Values.networkPolicy.enabled }}
+
+The NetworkPolicy that filters test-pod egress only works if your CNI
+enforces NetworkPolicy (Calico, Cilium, ...). The doctor shows whether it does.
+{{- else }}
+
+WARNING: networkPolicy.enabled is false: test pods can reach your cluster's
+internal network and cloud metadata.
+{{- end }}
+{{- if not .Values.tests.runtimeClassName }}
+
+Tip: run test pods under gVisor (tests.runtimeClassName=gvisor) so test code
+never talks to the node's kernel.
+{{- end }}

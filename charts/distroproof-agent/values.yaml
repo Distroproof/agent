@@ -1,0 +1,209 @@
+# Distroproof agent on Kubernetes. Every value is described in README.md.
+
+agent:
+  # Name of this runner, shown in logs and in the facts it reports
+  # (the panel knows the runner by its token). Required.
+  name: ""
+  # Runner token from Distroproof Settings > Runners. Stored in a Secret
+  # created by this chart. Leave empty when using existingSecret.
+  token: ""
+  # Name of an existing Secret with the token under the key "token"; used
+  # instead of agent.token.
+  existingSecret: ""
+  # The Distroproof runner API.
+  apiUrl: https://app.distroproof.com/api/runner/v2
+  # Tests run at the same time (each gets one test pod), 1-32.
+  concurrency: 2
+  # trace, debug, info, warn or error (RUST_LOG syntax works too).
+  logLevel: info
+  # json or text.
+  logFormat: json
+
+image:
+  repository: ghcr.io/distroproof/agent
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Pull secrets for the agent's own pod (private mirror of the agent image).
+imagePullSecrets: []
+
+tests:
+  # Namespace of the test pods. Empty: the release namespace. Another
+  # namespace must exist already; the Role and NetworkPolicy go there.
+  namespace: ""
+  # RuntimeClass of the test pods, e.g. "gvisor" (recommended: test code
+  # then never talks to the node's kernel). Empty: the cluster default.
+  runtimeClassName: ""
+  # Resources of the test container. Requests default to the limits.
+  resources:
+    limits:
+      cpu: "2"
+      memory: 2Gi
+      ephemeral-storage: 10Gi
+    requests: {}
+  # Size of the tmpfs at /tmp in test pods (counts towards memory).
+  tmpSize: 1Gi
+  nodeSelector: {}
+  tolerations: []
+  # Pull secrets (names) for test images and the stage init container.
+  imagePullSecrets: []
+  # Always: tests get the current image of a tag. IfNotPresent or Never
+  # for air-gapped clusters with pre-pulled images.
+  imagePullPolicy: Always
+  # Run test pods in a user namespace (hostUsers: false): root in a test is
+  # an unprivileged uid on the node. Needs Kubernetes 1.33+ and node
+  # support (Linux 6.3+, containerd 2.0+ or CRI-O 1.25+).
+  userNamespace: false
+  # Public IPv4 name servers for test pods (dnsPolicy None). Empty: the
+  # cluster DNS.
+  dnsServers: []
+  podLabels: {}
+  podAnnotations: {}
+
+networkPolicy:
+  # Test pods get no ingress, and egress only to DNS and public addresses.
+  # Needs a CNI that enforces NetworkPolicy (Calico, Cilium, ...).
+  enabled: true
+  # IPv4 ranges test pods may not reach: private, CGNAT, loopback,
+  # link-local (cloud metadata 169.254.169.254) and reserved ranges.
+  blockedCidrs:
+    - 0.0.0.0/8
+    - 10.0.0.0/8
+    - 100.64.0.0/10
+    - 127.0.0.0/8
+    - 169.254.0.0/16
+    - 172.16.0.0/12
+    - 192.0.0.0/24
+    - 192.0.2.0/24
+    - 192.168.0.0/16
+    - 198.18.0.0/15
+    - 198.51.100.0/24
+    - 203.0.113.0/24
+    - 224.0.0.0/4
+    - 240.0.0.0/4
+  # TCP and UDP ports test pods may not use: SMTP and crypto-mining pools.
+  # Empty: every port. Needs NetworkPolicy endPort support (Kubernetes
+  # 1.25+, most CNIs).
+  blockedPorts: [25, 465, 587, 3333, 3334, 3335, 3336, 3357, 4444, 5555, 5588, 6666, 7777, 10128, 10343, 14433, 14444, 15555, 17777, 18081, 20535, 20580, 45560, 45700]
+  # Allow IPv6 egress (to global unicast addresses only).
+  allowIPv6: false
+  # Where the cluster DNS runs (used when tests.dnsServers is empty).
+  dns:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kube-system
+    podSelector:
+      matchLabels:
+        k8s-app: kube-dns
+  # Extra egress rules for test pods (NetworkPolicy egress rule objects),
+  # e.g. a package mirror inside your network.
+  extraEgress: []
+
+serviceAccount:
+  create: true
+  # Default: the release's full name.
+  name: ""
+  annotations: {}
+
+rbac:
+  # Role and RoleBinding in the test namespace: pods (create, get, list,
+  # delete), pods/exec and pods/attach (create, get).
+  create: true
+
+# The agent's own pod.
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+# Packages are downloaded here before they go into a test pod.
+workDir:
+  sizeLimit: 20Gi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: [ALL]
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+# Health and Prometheus metrics (/healthz, /metrics) of the agent pod.
+metrics:
+  port: 9187
+
+# Running tests may finish for this long when the agent stops (upgrade,
+# drain); after that they are stopped and reported.
+shutdownGraceSeconds: 60
+
+# Systems this runner tests: Distroproof system key -> image. A claim must
+# name exactly this image. Remove the ones you do not want; images must be
+# pullable by the cluster (or mirrored, see README).
+distros:
+  ubuntu-26.10: ubuntu:26.10
+  ubuntu-26.04: ubuntu:26.04
+  ubuntu-24.04: ubuntu:24.04
+  ubuntu-22.04: ubuntu:22.04
+  ubuntu-20.04: ubuntu:20.04
+  ubuntu-18.04: ubuntu:18.04
+  debian-13: debian:13
+  debian-12: debian:12
+  debian-testing: debian:testing
+  debian-11: debian:11
+  debian-10: debian:10
+  kali-rolling: kalilinux/kali-rolling:latest
+  fedora-45: fedora:45
+  fedora-44: fedora:44
+  fedora-rawhide: fedora:rawhide
+  centos-stream-10: quay.io/centos/centos:stream10
+  centos-stream-9: quay.io/centos/centos:stream9
+  almalinux-10: almalinux:10
+  almalinux-9: almalinux:9
+  almalinux-8: almalinux:8
+  rocky-10: rockylinux/rockylinux:10
+  rocky-9: rockylinux/rockylinux:9
+  rocky-8: rockylinux/rockylinux:8
+  oraclelinux-10: oraclelinux:10
+  oraclelinux-9: oraclelinux:9
+  oraclelinux-8: oraclelinux:8
+  ubi-10: registry.access.redhat.com/ubi10/ubi:latest
+  ubi-9: registry.access.redhat.com/ubi9/ubi:latest
+  ubi-8: registry.access.redhat.com/ubi8/ubi:latest
+  amazonlinux-2023: amazonlinux:2023
+  amazonlinux-2027: amazonlinux:2027
+  amazonlinux-2: amazonlinux:2
+  centos-7: centos:7
+  opensuse-leap-16.0: opensuse/leap:16.0
+  opensuse-tumbleweed: opensuse/tumbleweed:latest
+  sle-bci-16: registry.suse.com/bci/bci-base:16.0
+  sle-bci-15: registry.suse.com/bci/bci-base:15.7
+  opensuse-leap-15.6: opensuse/leap:15.6
+  alpine-3.24: alpine:3.24
+  alpine-3.23: alpine:3.23
+  alpine-edge: alpine:edge
+  void-musl: ghcr.io/void-linux/void-musl:latest
+  arch: archlinux:latest
+  manjaro: manjarolinux/base:latest
+  void-glibc: ghcr.io/void-linux/void-glibc:latest
+  gentoo: gentoo/stage3:latest
+  nixos: nixos/nix:2.35.5
+  photon-5: photon:5.0
+  mageia-10: mageia:10
+  mageia-9: mageia:9
+  wolfi: cgr.dev/chainguard/wolfi-base:latest

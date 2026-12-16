@@ -1,0 +1,51 @@
+{{- if .Values.networkPolicy.enabled }}
+# Test pods: no ingress; egress to DNS and to public addresses only (not
+# to private, link-local/metadata or reserved ranges), without SMTP and
+# mining-pool ports. Enforced only by a CNI that implements NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "distroproof-agent.fullname" . }}-tests
+  namespace: {{ include "distroproof-agent.testNamespace" . }}
+  labels:
+    {{- include "distroproof-agent.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: distroproof-agent
+      distroproof.com/role: test
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    {{- if not .Values.tests.dnsServers }}
+    - to:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.dns.namespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.dns.podSelector | nindent 12 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- with .Values.networkPolicy.blockedCidrs }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+        {{- if .Values.networkPolicy.allowIPv6 }}
+        - ipBlock:
+            # Global unicast only.
+            cidr: 2000::/3
+        {{- end }}
+      {{- if .Values.networkPolicy.blockedPorts }}
+      ports:
+        {{- include "distroproof-agent.allowedPorts" . | trim | nindent 8 }}
+      {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
