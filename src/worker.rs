@@ -23,6 +23,7 @@ use crate::api::{
     UNKNOWN_STATUS,
 };
 use crate::config::{BackendKind, Config};
+use crate::custom_image;
 use crate::executor::{self, Job};
 use crate::journal::{Entry, Journal};
 use crate::sandbox::{Backend, SandboxError};
@@ -254,6 +255,7 @@ async fn dispatch(runner: Arc<Runner>, journal: Journal) {
             agent: Some(AgentSelf::new(
                 runner.backend.name(),
                 runner.config.concurrency,
+                runner.config.custom_images.enabled,
             )),
             capacity: Some(runner.config.concurrency),
             disk_free_bytes: docker
@@ -460,12 +462,66 @@ async fn test_claim(r: &Runner, claim: &Claim, dir: &Path, started: Instant) -> 
     if let Err(m) = claim.validate(r.api.base()) {
         return refuse(FailureKind::ClaimInvalid, Some(m));
     }
-    match r.config.distros.get(&target.distro) {
-        Some(image) if *image == target.image => {}
-        Some(image) => return refuse(FailureKind::ImageMismatch, Some(image.clone())),
-        None => return refuse(FailureKind::DistroNotConfigured, None),
-    }
+    let Some(custom) = &target.custom else {
+        match r.config.distros.get(&target.distro) {
+            Some(image) if *image == target.image => {}
+            Some(image) => return refuse(FailureKind::ImageMismatch, Some(image.clone())),
+            None => return refuse(FailureKind::DistroNotConfigured, None),
+        }
+        return download_and_run(r, claim, &target.image, dir, started).await;
+    };
 
+    // A custom image: the policy instead of the configured systems.
+    let reference = match custom_image::check(&r.config.custom_images, &target.image) {
+        Ok(reference) => reference,
+        Err(e) => return refuse(e.kind, Some(e.detail)),
+    };
+    tracing::info!(name = %custom.name, base = %custom.base, image = %reference.canonical(), "custom image target");
+    // The pull may use up to half of the test's time.
+    let limit = Duration::from_secs(target.timeout_minutes.max(1) * 60);
+    let budget = limit.saturating_sub(started.elapsed()) / 2;
+    if let Err(e) = r
+        .backend
+        .prepare_custom_image(&reference, budget.max(Duration::from_secs(30)))
+        .await
+    {
+        return refuse(e.kind, Some(e.detail));
+    }
+    let mut facts = download_and_run(r, claim, &reference.canonical(), dir, started).await;
+    r.backend.release_custom_image(&reference).await;
+    if let Some(f) = facts.failure.as_mut() {
+        if custom_pull_failure(f.kind, f.detail.as_deref().unwrap_or("")) {
+            f.kind = FailureKind::CustomImagePullFailed;
+        }
+    }
+    facts
+}
+
+/// A start or image failure that is the custom image's pull (Kubernetes
+/// pulls while the pod starts; docker create pulls a missing image).
+fn custom_pull_failure(kind: FailureKind, detail: &str) -> bool {
+    matches!(kind, FailureKind::Start | FailureKind::Image)
+        && [
+            "ErrImagePull",
+            "ImagePullBackOff",
+            "InvalidImageName",
+            "ErrImageNeverPull",
+            "pull access denied",
+            "manifest unknown",
+            "docker pull",
+        ]
+        .iter()
+        .any(|p| detail.contains(p))
+}
+
+async fn download_and_run(
+    r: &Runner,
+    claim: &Claim,
+    image: &str,
+    dir: &Path,
+    started: Instant,
+) -> Facts {
+    let target = &claim.target;
     let input = dir.join("in");
     let prepared = std::fs::create_dir_all(&input).and_then(|_| {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
@@ -492,7 +548,7 @@ async fn test_claim(r: &Runner, claim: &Claim, dir: &Path, started: Instant) -> 
     }
     let job = Job {
         target_id: target.id,
-        image: target.image.clone(),
+        image: image.to_string(),
         timeout_minutes: target.timeout_minutes,
         plan: claim.plan.clone(),
         upload: file,
@@ -508,6 +564,23 @@ async fn test_claim(r: &Runner, claim: &Claim, dir: &Path, started: Instant) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognises_custom_image_pull_failures() {
+        assert!(custom_pull_failure(
+            FailureKind::Start,
+            "test container: ErrImagePull: not found"
+        ));
+        assert!(custom_pull_failure(
+            FailureKind::Image,
+            "docker pull failed: manifest unknown"
+        ));
+        assert!(!custom_pull_failure(
+            FailureKind::Start,
+            "docker start failed: oom"
+        ));
+        assert!(!custom_pull_failure(FailureKind::Sandbox, "ErrImagePull"));
+    }
 
     #[test]
     fn reads_free_disk_and_memory() {

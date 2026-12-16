@@ -56,6 +56,20 @@ pub struct ClaimTarget {
     /// Seconds the target waited in the queue.
     #[serde(default)]
     pub queued_seconds: Option<u64>,
+    /// Set for a custom image (bring your own image): `distro` is then
+    /// `custom/<slug>` and `image` a digest-pinned reference. Only sent to
+    /// agents that claim with `custom_images: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<CustomTarget>,
+}
+
+/// A team's own image registered as a test system.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CustomTarget {
+    /// Display name the team gave it.
+    pub name: String,
+    /// The known system it is based on (decides install steps).
+    pub base: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -86,6 +100,24 @@ impl Claim {
                 "timeout_minutes {} is out of range",
                 t.timeout_minutes
             ));
+        }
+        if let Some(c) = &t.custom {
+            let slug_ok = t.distro.strip_prefix("custom/").is_some_and(|s| {
+                !s.is_empty()
+                    && s.len() <= 100
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            });
+            if !slug_ok {
+                return Err("a custom target's distro must be custom/<slug>".into());
+            }
+            if c.name.trim().is_empty()
+                || c.name.len() > 200
+                || c.base.is_empty()
+                || c.base.len() > 100
+            {
+                return Err("a custom target needs a name and a base system".into());
+            }
         }
         let p = &self.run.package;
         if p.sha256.len() != 64 || !p.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -279,15 +311,18 @@ pub struct AgentSelf {
     pub platform: String,
     /// Tests run at the same time (config concurrency).
     pub capacity: usize,
+    /// Accepts custom-image targets (`[custom_images] enabled`).
+    pub custom_images: bool,
 }
 
 impl AgentSelf {
-    pub fn new(backend: &str, capacity: usize) -> Self {
+    pub fn new(backend: &str, capacity: usize, custom_images: bool) -> Self {
         Self {
             version: version::VERSION.to_string(),
             backend: backend.to_string(),
             platform: platform().to_string(),
             capacity,
+            custom_images,
         }
     }
 }
@@ -671,11 +706,12 @@ mod tests {
     #[test]
     fn claim_status_carries_the_agent_object() {
         let status = ClaimStatus {
-            agent: Some(AgentSelf::new("kubernetes", 2)),
+            agent: Some(AgentSelf::new("kubernetes", 2, true)),
             capacity: Some(2),
             ..ClaimStatus::default()
         };
         let v = serde_json::to_value(&status).unwrap();
+        assert_eq!(v["agent"]["custom_images"], true);
         assert_eq!(v["agent"]["backend"], "kubernetes");
         assert_eq!(v["agent"]["capacity"], 2);
         assert_eq!(v["agent"]["version"], version::VERSION);
@@ -686,6 +722,62 @@ mod tests {
         // Without it the body is what older agents sent.
         let v = serde_json::to_value(ClaimStatus::default()).unwrap();
         assert_eq!(v, serde_json::json!({}));
+    }
+
+    fn claim_json(target: serde_json::Value) -> Claim {
+        serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "target": target,
+            "run": {"id": "r", "package": {"name": "a", "format": "binary", "size": 1,
+                    "sha256": "0".repeat(64), "url": "https://x/api/targets/1/package"}},
+            "plan": {"schema": 1, "package": {"file": "a"},
+                     "steps": [{"id": "s", "exec": {"script": "true"}, "timeout": "helper",
+                                "on_timeout": "stop", "on_failure": "stop"}]}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn custom_targets_parse_and_validate() {
+        let digest = format!("ghcr.io/acme/img@sha256:{}", "a".repeat(64));
+        // Old panels: no custom object.
+        let c = claim_json(serde_json::json!({"id": 1, "distro": "ubuntu-24.04",
+            "image": "ubuntu:24.04", "timeout_minutes": 30}));
+        assert!(c.target.custom.is_none());
+        assert!(c.validate("https://x/api").is_ok());
+        assert!(serde_json::to_value(&c.target)
+            .unwrap()
+            .get("custom")
+            .is_none());
+
+        let c = claim_json(serde_json::json!({"id": 1, "distro": "custom/golden-rhel9",
+            "image": digest, "timeout_minutes": 30, "family": "rpm", "libc": "glibc",
+            "custom": {"name": "Golden RHEL 9", "base": "rhel-9", "extra": 1}}));
+        assert_eq!(
+            c.target.custom,
+            Some(CustomTarget {
+                name: "Golden RHEL 9".into(),
+                base: "rhel-9".into()
+            })
+        );
+        assert!(c.validate("https://x/api").is_ok());
+
+        for (distro, name, base) in [
+            ("golden", "n", "b"),
+            ("custom/", "n", "b"),
+            ("custom/a b", "n", "b"),
+            ("custom/x", " ", "b"),
+            ("custom/x", "n", ""),
+        ] {
+            let c = claim_json(
+                serde_json::json!({"id": 1, "distro": distro, "image": digest,
+                "timeout_minutes": 30, "custom": {"name": name, "base": base}}),
+            );
+            assert!(
+                c.validate("https://x/api").is_err(),
+                "{distro} {name} {base}"
+            );
+        }
     }
 
     #[test]

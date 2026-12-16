@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 use super::{Backend, ExecOutput, ExecRequest, ImageInfo, Sandbox, SandboxError, SandboxSpec};
+use crate::custom_image::{CustomImageError, Reference};
 
 /// What a fake exec returns.
 #[derive(Debug, Clone)]
@@ -57,6 +58,8 @@ pub struct Calls {
     pub execs: Mutex<Vec<ExecRequest>>,
     pub destroyed: AtomicUsize,
     pub killed: AtomicUsize,
+    /// "prepare <image>" and "release <image>" for custom images.
+    pub custom: Mutex<Vec<String>>,
 }
 
 /// What the fake reports for the runtime guard.
@@ -75,6 +78,8 @@ pub struct FakeBackend {
     pub usage: Arc<Mutex<FakeUsage>>,
     /// Files `read_file` returns, by path.
     pub files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// What `prepare_custom_image` answers (None: Ok).
+    pub custom_fail: Option<CustomImageError>,
 }
 
 /// A minimal 64-bit x86_64 ELF asking for `interp` (for inspection tests).
@@ -104,6 +109,7 @@ impl FakeBackend {
             fail_create: false,
             usage: Arc::new(Mutex::new(FakeUsage::default())),
             files: Arc::new(Mutex::new(HashMap::new())),
+            custom_fail: None,
         }
     }
 
@@ -179,6 +185,26 @@ impl Backend for FakeBackend {
 
     async fn maintain(&self, _images: &[String]) -> Result<(), SandboxError> {
         Ok(())
+    }
+
+    async fn prepare_custom_image(
+        &self,
+        image: &Reference,
+        _budget: Duration,
+    ) -> Result<(), CustomImageError> {
+        if let Ok(mut c) = self.calls.custom.lock() {
+            c.push(format!("prepare {}", image.canonical()));
+        }
+        match &self.custom_fail {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn release_custom_image(&self, image: &Reference) {
+        if let Ok(mut c) = self.calls.custom.lock() {
+            c.push(format!("release {}", image.canonical()));
+        }
     }
 }
 

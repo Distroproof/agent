@@ -203,7 +203,17 @@ impl Harness {
     }
 
     fn start_in(panel: &Panel, backend: FakeBackend, work: tempfile::TempDir) -> Self {
-        let config = config(panel, work.path());
+        Self::start_with(panel, backend, work, |_| {})
+    }
+
+    fn start_with(
+        panel: &Panel,
+        backend: FakeBackend,
+        work: tempfile::TempDir,
+        edit: impl FnOnce(&mut Config),
+    ) -> Self {
+        let mut config = config(panel, work.path());
+        edit(&mut config);
         let api = ApiClient::new(
             &config.api_url,
             Secret::new("test-token"),
@@ -673,5 +683,139 @@ async fn a_wrong_image_is_refused() {
         panel.requests("/package").await.is_empty(),
         "nothing downloaded"
     );
+    h.stop().await;
+}
+
+const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn custom_claim(panel: &Panel, target: u64, image: &str) -> Value {
+    let mut claim = panel.claim(target, None, None);
+    claim["target"]["distro"] = "custom/golden-rhel9".into();
+    claim["target"]["image"] = image.into();
+    claim["target"]["custom"] = serde_json::json!({"name": "Golden RHEL 9", "base": "rocky-9"});
+    claim
+}
+
+fn with_custom(c: &mut Config) {
+    c.custom_images.enabled = true;
+}
+
+#[tokio::test]
+async fn a_custom_image_runs_without_a_configured_system() {
+    let panel = Panel::start().await;
+    let image = format!("ghcr.io/acme/golden-rhel9@sha256:{DIGEST}");
+    panel.queue(custom_claim(&panel, 21, &image)).await;
+    panel.package(21, PACKAGE).await;
+    panel.result(21, 200).await;
+    let work = tempfile::tempdir().unwrap();
+    let h = Harness::start_with(&panel, FakeBackend::new(passing), work, with_custom);
+    let r = body(&panel.wait_for("/targets/21/result", 1).await[0]);
+    assert!(r["failure"].is_null(), "{r}");
+    assert!(r["image"].as_str().unwrap_or_default().starts_with(&image));
+    assert_eq!(steps(&r).len(), 2);
+    let claim_body = body(&panel.requests("/claim").await[0]);
+    assert_eq!(claim_body["agent"]["custom_images"], true);
+    // The distros list stays the configured systems.
+    assert_eq!(claim_body["distros"], serde_json::json!(["ubuntu-24.04"]));
+    let calls = h.backend.calls.custom.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![format!("prepare {image}"), format!("release {image}")]
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn custom_images_are_refused_when_disabled_or_not_pinned() {
+    let panel = Panel::start().await;
+    let pinned = format!("ghcr.io/acme/golden-rhel9@sha256:{DIGEST}");
+    panel.queue(custom_claim(&panel, 22, &pinned)).await;
+    panel.result(22, 200).await;
+    // Disabled (the default).
+    let h = Harness::start(&panel, FakeBackend::new(passing));
+    let r = body(&panel.wait_for("/targets/22/result", 1).await[0]);
+    assert_eq!(r["failure"]["kind"], "custom_image_refused");
+    assert!(r["failure"]["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("disabled"));
+    let claim_body = body(&panel.requests("/claim").await[0]);
+    assert_eq!(claim_body["agent"]["custom_images"], false);
+    h.stop().await;
+
+    for (id, image, want) in [
+        (
+            23,
+            "ghcr.io/acme/golden-rhel9:latest".to_string(),
+            "not pinned by digest",
+        ),
+        (
+            24,
+            format!("10.0.0.7:5000/acme/x@sha256:{DIGEST}"),
+            "IP address",
+        ),
+        (
+            25,
+            format!("registry.internal/acme/x@sha256:{DIGEST}"),
+            ".internal",
+        ),
+    ] {
+        let panel = Panel::start().await;
+        panel.queue(custom_claim(&panel, id, &image)).await;
+        panel.result(id, 200).await;
+        let work = tempfile::tempdir().unwrap();
+        let h = Harness::start_with(&panel, FakeBackend::new(passing), work, with_custom);
+        let r = body(&panel.wait_for(&format!("/targets/{id}/result"), 1).await[0]);
+        assert_eq!(r["failure"]["kind"], "custom_image_refused", "{image}");
+        assert!(
+            r["failure"]["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(want),
+            "{image}: {}",
+            r["failure"]["detail"]
+        );
+        assert!(
+            panel.requests("/package").await.is_empty(),
+            "nothing downloaded"
+        );
+        assert!(h.backend.calls.custom.lock().unwrap().is_empty());
+        assert!(h.backend.calls.created.lock().unwrap().is_empty());
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_custom_image_is_refused_before_the_download() {
+    let panel = Panel::start().await;
+    let image = format!("docker.io/acme/huge@sha256:{DIGEST}");
+    panel.queue(custom_claim(&panel, 26, &image)).await;
+    panel.result(26, 200).await;
+    let mut backend = FakeBackend::new(passing);
+    backend.custom_fail = Some(distroproof_agent::custom_image::CustomImageError::too_large(
+        "the image is 4096 MiB compressed for linux/amd64; this runner accepts custom images up to 2048 MiB",
+    ));
+    let work = tempfile::tempdir().unwrap();
+    let h = Harness::start_with(&panel, backend, work, with_custom);
+    let r = body(&panel.wait_for("/targets/26/result", 1).await[0]);
+    assert_eq!(r["failure"]["kind"], "custom_image_too_large");
+    assert!(panel.requests("/package").await.is_empty());
+    assert!(h.backend.calls.created.lock().unwrap().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn old_panels_without_custom_targets_are_unchanged() {
+    // An image that is not configured still needs the configured system,
+    // even with custom images enabled, when the claim has no custom object.
+    let panel = Panel::start().await;
+    let mut claim = panel.claim(27, None, None);
+    claim["target"]["image"] = format!("ghcr.io/acme/x@sha256:{DIGEST}").into();
+    panel.queue(claim).await;
+    panel.result(27, 200).await;
+    let work = tempfile::tempdir().unwrap();
+    let h = Harness::start_with(&panel, FakeBackend::new(passing), work, with_custom);
+    let r = body(&panel.wait_for("/targets/27/result", 1).await[0]);
+    assert_eq!(r["failure"]["kind"], "image_mismatch");
     h.stop().await;
 }

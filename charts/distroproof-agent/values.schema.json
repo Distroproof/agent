@@ -79,6 +79,15 @@
         "podAnnotations": { "$ref": "#/definitions/stringMap" }
       }
     },
+    "customImages": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "allowedRegistries": { "type": "array", "items": { "type": "string", "pattern": "^(\\*\\.)?[A-Za-z0-9.:-]+$" } },
+        "blockedRegistries": { "type": "array", "items": { "type": "string", "pattern": "^(\\*\\.)?[A-Za-z0-9.:-]+$" } }
+      }
+    },
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,

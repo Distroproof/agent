@@ -71,6 +71,20 @@ tests:
   podLabels: {}
   podAnnotations: {}
 
+# Custom images: your team's own images (e.g. a golden RHEL or Ubuntu
+# image in ECR, GHCR or Docker Hub) registered in Distroproof as test
+# systems "based on" a known system. The panel sends them pinned by
+# digest; the cluster pulls them with tests.imagePullSecrets. The agent
+# refuses references without a digest and registries on IP addresses,
+# localhost, single-label, .local or .internal names.
+customImages:
+  enabled: true
+  # Registry hosts custom images may come from, e.g.
+  # ["123456789012.dkr.ecr.us-east-1.amazonaws.com", "ghcr.io",
+  # "*.example.com"]. Empty: any public registry.
+  allowedRegistries: []
+  blockedRegistries: []
+
 networkPolicy:
   # Test pods get no ingress, and egress only to DNS and public addresses.
   # Needs a CNI that enforces NetworkPolicy (Calico, Cilium, ...).

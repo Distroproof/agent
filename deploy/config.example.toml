@@ -108,6 +108,20 @@ summary_seconds = 900
 # value = "tests"
 # effect = "NoSchedule"
 
+# Custom images: a team registers its own image (e.g. a golden RHEL or
+# Ubuntu image on GHCR, ECR Public or Docker Hub) as a test system "based
+# on" one of the known systems. The panel sends it pinned by digest; the
+# agent refuses references without a digest, registries on IP addresses,
+# localhost, single-label, .local and .internal names, and (docker) images
+# over max_size_mb compressed or without a linux image for this host's
+# platform. Pulled custom images are removed after their test.
+[custom_images]
+enabled = false
+max_size_mb = 2048                   # compressed, checked before the pull
+# max_unpacked_mb = 6144             # default 3 x max_size_mb, checked after the pull
+allowed_registries = []              # e.g. ["ghcr.io", "*.amazonaws.com"]; empty: any public registry
+blocked_registries = []
+
 # System key (as the panel names it) -> container image. A claim must name
 # exactly this image, so the panel cannot make the agent run other images.
 # List every system this agent should test.

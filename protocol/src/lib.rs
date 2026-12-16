@@ -358,6 +358,16 @@ pub enum FailureKind {
     Panic,
     /// The panel refused the agent's facts (422); sent as a minimal retry.
     Rejected,
+    /// A custom image (bring your own image) was refused by the agent's
+    /// policy: custom images disabled, a reference that is not pinned by
+    /// digest, a registry that is not allowed, or no image for this
+    /// agent's platform. Detail: why, in plain words.
+    CustomImageRefused,
+    /// A custom image is larger than the agent allows (detail: sizes).
+    CustomImageTooLarge,
+    /// A custom image could not be pulled (not found, needs credentials,
+    /// network or timeout). Detail: the registry's or runtime's message.
+    CustomImagePullFailed,
     /// A kind this version does not know.
     #[serde(other)]
     Other,
@@ -400,5 +410,21 @@ mod tests {
         let f: Failure =
             serde_json::from_str(r#"{"kind": "download_mismatch", "detail": "x"}"#).unwrap();
         assert_eq!(f.kind, FailureKind::DownloadMismatch);
+    }
+
+    #[test]
+    fn custom_image_failures_have_stable_codes() {
+        for (kind, code) in [
+            (FailureKind::CustomImageRefused, "custom_image_refused"),
+            (FailureKind::CustomImageTooLarge, "custom_image_too_large"),
+            (
+                FailureKind::CustomImagePullFailed,
+                "custom_image_pull_failed",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), code);
+            let back: FailureKind = serde_json::from_value(code.into()).unwrap();
+            assert_eq!(back, kind);
+        }
     }
 }

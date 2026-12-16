@@ -53,6 +53,9 @@ the token (unless `agent.existingSecret`), a ConfigMap with the agent's
 | `tests.dnsServers` | `[]` | Public IPv4 name servers for test pods (`dnsPolicy: None`). Empty: cluster DNS. |
 | `tests.podLabels` | `{}` | Extra labels on test pods. |
 | `tests.podAnnotations` | `{}` | Extra annotations on test pods. |
+| `customImages.enabled` | `true` | Accept custom images (your own images registered in Distroproof, pinned by digest). The cluster pulls them with `tests.imagePullSecrets`. |
+| `customImages.allowedRegistries` | `[]` | Registry hosts custom images may come from (`host`, `host:port`, `*.domain`). Empty: any registry with a public host name. |
+| `customImages.blockedRegistries` | `[]` | Registry hosts refused for custom images. |
 | `networkPolicy.enabled` | `true` | NetworkPolicy for test pods: no ingress, egress only to DNS and public addresses. Needs a CNI that enforces NetworkPolicy. |
 | `networkPolicy.blockedCidrs` | private, CGNAT, loopback, link-local, reserved IPv4 ranges | IPv4 ranges test pods may not reach (includes `169.254.169.254`). |
 | `networkPolicy.blockedPorts` | SMTP (25, 465, 587) and mining-pool ports | TCP/UDP ports test pods may not use; `[]` allows every port. |

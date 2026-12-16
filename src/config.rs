@@ -99,6 +99,9 @@ pub struct Config {
     /// Settings of the kubernetes backend.
     #[serde(default)]
     pub kubernetes: Kubernetes,
+    /// Custom images (a team's own image as a test system).
+    #[serde(default)]
+    pub custom_images: CustomImages,
     /// Systems this agent tests: panel system key -> image. A claim must
     /// name the same image, so the panel cannot make the agent run
     /// arbitrary images.
@@ -149,6 +152,55 @@ impl Limits {
             max_entries: self.archive_entries,
             ..crate::archive::Limits::default()
         }
+    }
+}
+
+/// Custom images: a team registers its own image (pinned by digest) as a
+/// test system. See `custom_image` for the checks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CustomImages {
+    /// Accept custom-image targets (the agent tells the panel in each
+    /// claim; the panel sends none to an agent without it).
+    pub enabled: bool,
+    /// Docker backend: largest compressed image (config + layers, as the
+    /// registry reports them) in MiB, checked before the pull.
+    pub max_size_mb: u64,
+    /// Docker backend: largest image once unpacked, in MiB (0: three times
+    /// max_size_mb). Checked after the pull; bigger images are removed.
+    pub max_unpacked_mb: u64,
+    /// Registry hosts custom images may come from: "ghcr.io",
+    /// "registry.example.com:5000" or "*.example.com". Empty: any public
+    /// registry.
+    pub allowed_registries: Vec<String>,
+    /// Registry hosts refused even when allowed.
+    pub blocked_registries: Vec<String>,
+}
+
+impl Default for CustomImages {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_size_mb: 2048,
+            max_unpacked_mb: 0,
+            allowed_registries: Vec::new(),
+            blocked_registries: Vec::new(),
+        }
+    }
+}
+
+impl CustomImages {
+    pub fn max_bytes(&self) -> u64 {
+        self.max_size_mb.saturating_mul(1 << 20)
+    }
+
+    pub fn max_unpacked_bytes(&self) -> u64 {
+        let mb = if self.max_unpacked_mb == 0 {
+            self.max_size_mb.saturating_mul(3)
+        } else {
+            self.max_unpacked_mb
+        };
+        mb.saturating_mul(1 << 20)
     }
 }
 
@@ -448,6 +500,23 @@ impl Config {
                 return Err(ConfigError::Invalid(format!("kubernetes.tolerations: {e}")));
             }
         }
+        let ci = &config.custom_images;
+        if ci.max_size_mb == 0 || ci.max_size_mb > 1 << 20 {
+            return invalid("custom_images.max_size_mb must be between 1 and 1048576");
+        }
+        if ci.max_unpacked_mb != 0 && ci.max_unpacked_mb < ci.max_size_mb {
+            return invalid("custom_images.max_unpacked_mb must be 0 or at least max_size_mb");
+        }
+        if let Some(bad) = ci
+            .allowed_registries
+            .iter()
+            .chain(&ci.blocked_registries)
+            .find(|p| !crate::custom_image::pattern_valid(p))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "custom_images: {bad:?} is not a registry host (host, host:port or *.domain)"
+            )));
+        }
         let p = &config.polling;
         if p.idle_min_ms == 0 || p.idle_min_ms > p.idle_max_ms || p.error_min_ms > p.error_max_ms {
             return invalid("polling: min values must be > 0 and <= max values");
@@ -665,6 +734,35 @@ mod tests {
             assert!(Config::parse(&text).is_err(), "{bad} accepted");
         }
         assert!(Config::parse(&k8s.replace("DP_TOKEN", "DP TOKEN")).is_err());
+    }
+
+    #[test]
+    fn parses_custom_images() {
+        let base = "api_url='https://x'\nname='r'\n";
+        let c = Config::parse(&format!("{base}[distros]\na='b'\n")).unwrap();
+        assert!(!c.custom_images.enabled);
+        assert_eq!(c.custom_images.max_bytes(), 2048 << 20);
+        assert_eq!(c.custom_images.max_unpacked_bytes(), 3 * (2048 << 20));
+        let c = Config::parse(&format!(
+            "{base}[custom_images]\nenabled=true\nmax_size_mb=100\nmax_unpacked_mb=500\nallowed_registries=['ghcr.io','*.amazonaws.com']\nblocked_registries=['registry.example.com:5000']\n[distros]\na='b'\n"
+        ))
+        .unwrap();
+        assert!(c.custom_images.enabled);
+        assert_eq!(c.custom_images.max_unpacked_bytes(), 500 << 20);
+        assert_eq!(c.custom_images.allowed_registries.len(), 2);
+        for bad in [
+            "max_size_mb=0",
+            "max_size_mb=10\nmax_unpacked_mb=5",
+            "allowed_registries=['https://ghcr.io']",
+            "blocked_registries=['']",
+            "size=1",
+        ] {
+            assert!(
+                Config::parse(&format!("{base}[custom_images]\n{bad}\n[distros]\na='b'\n"))
+                    .is_err(),
+                "{bad} accepted"
+            );
+        }
     }
 
     #[test]

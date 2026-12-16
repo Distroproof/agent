@@ -6,6 +6,7 @@
 pub mod api;
 pub mod archive;
 pub mod config;
+pub mod custom_image;
 pub mod doctor;
 pub mod elf;
 pub mod executor;

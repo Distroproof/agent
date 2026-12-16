@@ -1,6 +1,6 @@
 [package]
 name = "distroproof-protocol"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.87"
 description = "Wire types between the Distroproof agent and the panel: the plan the agent runs and the facts it reports"

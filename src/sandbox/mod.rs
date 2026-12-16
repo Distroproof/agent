@@ -20,6 +20,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::config::{BackendKind, Config};
+use crate::custom_image::{CustomImageError, Reference};
 
 pub mod capture;
 pub mod docker;
@@ -177,6 +178,23 @@ pub trait Backend: Send + Sync {
 
     /// Daily upkeep: refresh images, prune what is unused.
     async fn maintain(&self, images: &[String]) -> Result<(), SandboxError>;
+
+    /// Get a custom image (already checked against the policy) ready
+    /// within `budget`: on docker, ask the registry for its size and
+    /// platform, then pull it under the size and disk limits. Default:
+    /// nothing to do (Kubernetes: the kubelet pulls with the cluster's
+    /// pull secrets). Every Ok must be followed by `release_custom_image`.
+    async fn prepare_custom_image(
+        &self,
+        _image: &Reference,
+        _budget: Duration,
+    ) -> Result<(), CustomImageError> {
+        Ok(())
+    }
+
+    /// The test of a custom image is over: drop the image when no other
+    /// test uses it (the box keeps only the configured systems' images).
+    async fn release_custom_image(&self, _image: &Reference) {}
 }
 
 #[async_trait]

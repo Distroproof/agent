@@ -13,8 +13,10 @@
 //! calls go to gVisor's user-space kernel instead of the host kernel (see
 //! README "Kernel isolation (gVisor)").
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -25,7 +27,8 @@ use super::capture::read_capped;
 use super::{
     Backend, ExecOutput, ExecRequest, ImageInfo, Sandbox, SandboxError, SandboxSpec, PROCESS_LIST,
 };
-use crate::config::{Config, Limits, Timeouts};
+use crate::config::{Config, CustomImages, Limits, Timeouts};
+use crate::custom_image::{self, mib, CustomImageError, Reference};
 
 /// Label on every container (and the network) this runner creates.
 pub const LABEL: &str = "com.distroproof.agent";
@@ -57,11 +60,24 @@ pub struct DockerBackend {
     nameservers: Vec<String>,
     limits: Limits,
     timeouts: Timeouts,
+    custom: CustomImages,
+    /// One file per pulled custom image (its reference), so the image is
+    /// removed after its test or, at the latest, by `maintain`.
+    custom_dir: PathBuf,
+    docker_root: PathBuf,
+    min_free_disk_gb: u64,
+    /// Running tests per custom image reference.
+    custom_in_use: Mutex<HashMap<String, usize>>,
 }
 
 impl DockerBackend {
     pub fn new(config: &Config) -> Self {
         Self {
+            custom: config.custom_images.clone(),
+            custom_dir: config.work_dir.join("custom-images"),
+            docker_root: config.docker_root.clone(),
+            min_free_disk_gb: config.min_free_disk_gb,
+            custom_in_use: Mutex::new(HashMap::new()),
             network: config.network.clone(),
             bridge: config.bridge.clone(),
             runtime: config.runtime.clone(),
@@ -153,6 +169,207 @@ impl DockerBackend {
                 Some((id, created))
             })
             .collect())
+    }
+}
+
+impl DockerBackend {
+    fn record_path(&self, image: &str) -> PathBuf {
+        use sha2::Digest;
+        self.custom_dir
+            .join(hex::encode(sha2::Sha256::digest(image.as_bytes())))
+    }
+
+    /// Custom images pulled and not yet removed: (record file, reference).
+    pub fn custom_records(&self) -> Vec<(PathBuf, String)> {
+        let Ok(entries) = std::fs::read_dir(&self.custom_dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let text = std::fs::read_to_string(e.path()).ok()?;
+                let image = text.trim().to_string();
+                (!image.is_empty()).then(|| (e.path(), image))
+            })
+            .collect()
+    }
+
+    /// Remove a custom image unless a container still uses it. Returns
+    /// whether it is gone.
+    async fn remove_custom(&self, image: &str) -> bool {
+        match docker(&["image", "rm", image], self.cli_timeout()).await {
+            Ok(out) if out.status == 0 || out.stderr.contains("No such image") => {
+                let _ = std::fs::remove_file(self.record_path(image));
+                tracing::info!(image, "removed custom image");
+                true
+            }
+            Ok(out) => {
+                tracing::info!(image, reason = %out.stderr.trim(), "custom image kept for now");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(image, error = %e, "removing custom image failed");
+                false
+            }
+        }
+    }
+
+    /// Remove every recorded custom image no container uses.
+    pub async fn prune_custom_images(&self) -> usize {
+        let mut removed = 0;
+        for (path, image) in self.custom_records() {
+            if self
+                .custom_in_use
+                .lock()
+                .map(|m| m.contains_key(&image))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if self.remove_custom(&image).await {
+                removed += 1;
+            } else if self.has_image(&image).await.ok().flatten().is_none() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        removed
+    }
+
+    fn free_bytes(&self) -> Option<u64> {
+        let root = if self.docker_root.exists() {
+            self.docker_root.as_path()
+        } else {
+            Path::new("/")
+        };
+        crate::worker::free_disk(root).ok()
+    }
+
+    /// Bytes an image takes on disk once unpacked. `image inspect` gives
+    /// that with the classic storage drivers but the compressed content
+    /// size with the containerd image store, where `image ls` gives the
+    /// unpacked size; the larger of both is used.
+    pub async fn image_disk_size(&self, image: &str, digest: &str) -> Option<u64> {
+        let inspect = docker(
+            &["image", "inspect", "--format", "{{.Size}}", image],
+            self.cli_timeout(),
+        )
+        .await
+        .ok()
+        .and_then(|o| o.stdout.trim().parse::<u64>().ok());
+        let listed = docker(
+            &[
+                "image",
+                "ls",
+                "--digests",
+                "--no-trunc",
+                "--format",
+                "{{.Digest}} {{.Size}}",
+            ],
+            self.cli_timeout(),
+        )
+        .await
+        .ok()
+        .and_then(|o| {
+            o.stdout.lines().find_map(|l| {
+                let (d, size) = l.split_once(' ')?;
+                (d == digest).then(|| parse_human_size(size)).flatten()
+            })
+        });
+        inspect.max(listed)
+    }
+
+    async fn pull_custom(&self, r: &Reference, budget: Duration) -> Result<(), CustomImageError> {
+        let image = r.canonical();
+        if self.has_image(&image).await.ok().flatten().is_some() {
+            tracing::info!(image = %image, "custom image already present");
+            return Ok(());
+        }
+        let platform = crate::api::platform();
+        let http = custom_image::probe_client(Duration::from_secs(30))?;
+        let probe = tokio::time::timeout(
+            Duration::from_secs(90),
+            custom_image::RegistryClient::new(&http, r).probe(&r.digest_ref(), platform),
+        )
+        .await
+        .map_err(|_| CustomImageError::pull_failed("the registry did not answer in time"))??;
+        tracing::info!(
+            image = %image,
+            compressed_mb = mib(probe.compressed_bytes),
+            platform = %probe.platform,
+            manifest = %probe.manifest_digest,
+            "custom image probed"
+        );
+        let max = self.custom.max_bytes();
+        if probe.compressed_bytes > max {
+            return Err(CustomImageError::too_large(format!(
+                "the image is {} MiB compressed for {platform}; this runner accepts custom images up to {} MiB",
+                mib(probe.compressed_bytes),
+                mib(max)
+            )));
+        }
+        let floor = self.min_free_disk_gb * 1_000_000_000;
+        if let Some(free) = self.free_bytes() {
+            // Unpacked images are usually 2-3 times their compressed size.
+            if free < floor.saturating_add(probe.compressed_bytes.saturating_mul(3)) {
+                return Err(CustomImageError::pull_failed(format!(
+                    "the runner has too little free disk space for this image right now ({} GB free); this is a problem on our side",
+                    free / 1_000_000_000
+                )));
+            }
+        }
+
+        std::fs::create_dir_all(&self.custom_dir)
+            .and_then(|_| std::fs::write(self.record_path(&image), format!("{image}\n")))
+            .map_err(|e| {
+                CustomImageError::pull_failed(format!("recording the custom image: {e}"))
+            })?;
+        let timeout = budget.min(Duration::from_secs(self.timeouts.image_pull));
+        let args = ["pull", "-q", image.as_str()];
+        let pull = docker(&args, timeout);
+        tokio::pin!(pull);
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let out = loop {
+            tokio::select! {
+                out = &mut pull => break out,
+                _ = tick.tick() => {
+                    if self.free_bytes().is_some_and(|f| f < floor) {
+                        // Dropping the pull stops the CLI; the daemon then
+                        // cancels the pull.
+                        return Err(CustomImageError::too_large(format!(
+                            "pulling the image filled the runner's disk below its {} GB reserve; the pull was stopped",
+                            self.min_free_disk_gb
+                        )));
+                    }
+                }
+            }
+        };
+        match out {
+            Ok(o) if o.status == 0 => {}
+            Ok(o) => {
+                let detail: String = o.stderr.trim().chars().take(500).collect();
+                return Err(CustomImageError::pull_failed(format!(
+                    "docker pull failed: {detail}"
+                )));
+            }
+            Err(SandboxError::Timeout { seconds, .. }) => {
+                return Err(CustomImageError::pull_failed(format!(
+                    "the image pull did not finish within {seconds} s"
+                )))
+            }
+            Err(e) => return Err(CustomImageError::pull_failed(e.to_string())),
+        }
+
+        let size = self.image_disk_size(&image, &r.digest_ref()).await;
+        let max_unpacked = self.custom.max_unpacked_bytes();
+        if let Some(size) = size.filter(|s| *s > max_unpacked) {
+            return Err(CustomImageError::too_large(format!(
+                "the image is {} MiB unpacked; this runner accepts custom images up to {} MiB unpacked",
+                mib(size),
+                mib(max_unpacked)
+            )));
+        }
+        tracing::info!(image = %image, unpacked_mb = size.map(mib), "custom image pulled");
+        Ok(())
     }
 }
 
@@ -335,6 +552,41 @@ impl Backend for DockerBackend {
         Ok(ids.len())
     }
 
+    async fn prepare_custom_image(
+        &self,
+        image: &Reference,
+        budget: Duration,
+    ) -> Result<(), CustomImageError> {
+        if let Ok(mut m) = self.custom_in_use.lock() {
+            *m.entry(image.canonical()).or_insert(0) += 1;
+        }
+        let result = self.pull_custom(image, budget).await;
+        if result.is_err() {
+            self.release_custom_image(image).await;
+        }
+        result
+    }
+
+    async fn release_custom_image(&self, image: &Reference) {
+        let image = image.canonical();
+        let last = match self.custom_in_use.lock() {
+            Ok(mut m) => match m.get_mut(&image) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    false
+                }
+                _ => {
+                    m.remove(&image);
+                    true
+                }
+            },
+            Err(_) => true,
+        };
+        if last && self.record_path(&image).exists() {
+            self.remove_custom(&image).await;
+        }
+    }
+
     async fn maintain(&self, images: &[String]) -> Result<(), SandboxError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -381,6 +633,11 @@ impl Backend for DockerBackend {
             }
         }
 
+        let custom = self.prune_custom_images().await;
+        if custom > 0 {
+            tracing::info!(removed = custom, "removed custom images");
+        }
+
         for args in [
             &[
                 "container",
@@ -411,6 +668,24 @@ impl Backend for DockerBackend {
             })
         }
     }
+}
+
+/// Docker's human sizes ("13.4MB", "1.2GB", "512kB", "100B"; decimal
+/// units) -> bytes.
+pub fn parse_human_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let split = s.find(|c: char| c.is_ascii_alphabetic())?;
+    let (num, unit) = s.split_at(split);
+    let n: f64 = num.trim().parse().ok()?;
+    let mult = match unit.to_ascii_lowercase().as_str() {
+        "b" => 1.0,
+        "kb" => 1e3,
+        "mb" => 1e6,
+        "gb" => 1e9,
+        "tb" => 1e12,
+        _ => return None,
+    };
+    Some((n * mult) as u64)
 }
 
 /// `docker create` arguments for one target's container.
@@ -978,6 +1253,16 @@ mod tests {
         assert_eq!(parse_percent("97.53%\n"), Some(97.53));
         assert_eq!(parse_percent("0.00%"), Some(0.0));
         assert_eq!(parse_percent("--"), None);
+    }
+
+    #[test]
+    fn parses_human_sizes() {
+        assert_eq!(parse_human_size("13.4MB"), Some(13_400_000));
+        assert_eq!(parse_human_size("1.2GB"), Some(1_200_000_000));
+        assert_eq!(parse_human_size("512kB"), Some(512_000));
+        assert_eq!(parse_human_size("100B"), Some(100));
+        assert_eq!(parse_human_size("N/A"), None);
+        assert_eq!(parse_human_size("12"), None);
     }
 
     #[test]

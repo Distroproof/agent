@@ -203,12 +203,40 @@ sudo distroproof-agent-rollback                 # back to the previous release
 ```
 
 Configuration reference with defaults: `deploy/config.example.toml`.
-`[distros]` maps the panel's system keys to images; only those images run.
+`[distros]` maps the panel's system keys to images; only those images run,
+apart from custom images when `[custom_images]` is enabled (below).
+
+### Custom images
+
+A team can register its own image (a golden RHEL or Ubuntu image on GHCR,
+ECR Public or Docker Hub) as a test system "based on" one of the known
+systems. With `[custom_images] enabled = true` the agent tells the panel
+in each claim (`"agent": {"custom_images": true}`) and accepts targets with
+a `custom` object; their image must be pinned by digest. Before anything
+runs the agent checks:
+
+- the reference: `registry/repository@sha256:<64 hex digits>` (a tag alone
+  is refused);
+- the registry: a public host name, not an IP address, `localhost`, a
+  single-label name, `.local` or `.internal`; in `allowed_registries` when
+  that is set, never in `blocked_registries` (`*.example.com` matches
+  subdomains);
+- on Docker: the registry's manifest, anonymously, through a resolver that
+  refuses private addresses: the image must have this host's platform
+  (`linux/amd64` or `linux/arm64`) and be at most `max_size_mb` compressed.
+  Then it is pulled within the test's time, the pull stops when the disk
+  falls below `min_free_disk_gb`, and an image over `max_unpacked_mb`
+  unpacked is removed. The image is removed after its test (`maintain`
+  removes any left over, and `doctor` lists them).
+
+A refusal is reported as `custom_image_refused`, `custom_image_too_large`
+or `custom_image_pull_failed` with the reason; the panel shows it and does
+not charge the test. On Docker only public images can be pulled.
 
 ## Operate
 
 ```sh
-distroproof-agent doctor              # token, panel API, Docker, isolation, runtime, images, firewall, kernel log, egress, disk, memory
+distroproof-agent doctor              # token, panel API, Docker, isolation, runtime, images, firewall, kernel log, egress, custom images, disk, memory
 distroproof-agent check-config        # parse the config, no network
 journalctl -u distroproof-agent -f -o cat      # JSON lines
 curl -s 127.0.0.1:9187/healthz; curl -s 127.0.0.1:9187/metrics
@@ -381,6 +409,12 @@ mirrors, install scripts) like on any machine.
   download from distro mirrors; without internet access those steps fail.
 - A package mirror inside your network: allow it with
   `networkPolicy.extraEgress`.
+- Custom images (your own images registered in Distroproof, pinned by
+  digest) are pulled by the cluster with `tests.imagePullSecrets`, so they
+  can be private (ECR, GHCR). `customImages.enabled` (default `true`)
+  turns them on; `customImages.allowedRegistries` limits where they may
+  come from. Registries on IP addresses, `localhost`, single-label,
+  `.local` and `.internal` names are refused.
 
 ### Troubleshooting
 

@@ -321,3 +321,64 @@ async fn an_unschedulable_pod_fails_fast_with_the_schedulers_message() {
         "the unschedulable pod was removed"
     );
 }
+
+/// A custom image as the panel sends it: pinned by digest, any public
+/// registry. The cluster pulls it like any test image.
+#[tokio::test]
+#[ignore = "needs a Kubernetes cluster"]
+async fn runs_a_digest_pinned_custom_image() {
+    let image = std::env::var("DP_CUSTOM_IMAGE").unwrap_or_else(|_| {
+        "docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f".into()
+    });
+    let mut c = config();
+    c.custom_images.enabled = true;
+    let reference = distroproof_agent::custom_image::check(&c.custom_images, &image)
+        .expect("policy accepts the image");
+    let backend = KubernetesBackend::new(&c).await.expect("client");
+    backend
+        .prepare_custom_image(&reference, t(60))
+        .await
+        .expect("nothing to prepare on kubernetes");
+    let dir = staged();
+    let spec = SandboxSpec {
+        target_id: 9_101,
+        image: reference.canonical(),
+        max_duration: t(600),
+    };
+    let sb = backend.create(&spec, dir.path()).await.expect("started");
+    let info = sb.image().expect("image info");
+    assert!(
+        info.digest
+            .as_deref()
+            .unwrap_or("")
+            .ends_with(&reference.digest),
+        "{info:?}"
+    );
+    let out = sb
+        .exec(ExecRequest::script(
+            "read -r l < /dp/pkg.deb; echo \"$l\"",
+            &[],
+            t(60),
+        ))
+        .await
+        .unwrap();
+    assert!(out.output.contains("package bytes"), "{}", out.output);
+    sb.destroy().await;
+    backend.release_custom_image(&reference).await;
+
+    // A digest the registry does not have fails fast with the pull error.
+    let missing = format!("docker.io/library/alpine@sha256:{}", "0".repeat(64));
+    let spec = SandboxSpec {
+        target_id: 9_102,
+        image: missing,
+        max_duration: t(600),
+    };
+    let err = match backend.create(&spec, dir.path()).await {
+        Ok(_) => panic!("started"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("ErrImagePull") || err.contains("ImagePullBackOff"),
+        "{err}"
+    );
+}

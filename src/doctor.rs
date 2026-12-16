@@ -221,7 +221,75 @@ async fn docker_checks(config: &Config, mut checks: Vec<Check>) -> Vec<Check> {
 
     // Egress probes from a real test container.
     checks.push(egress(config, t).await);
+    checks.push(custom_images_docker(config, &backend).await);
     finish(checks, config)
+}
+
+/// Registries a custom image may come from, for messages.
+fn registries(config: &Config) -> String {
+    let c = &config.custom_images;
+    let mut s = if c.allowed_registries.is_empty() {
+        "any public registry".to_string()
+    } else {
+        c.allowed_registries.join(", ")
+    };
+    if !c.blocked_registries.is_empty() {
+        s.push_str(&format!(" except {}", c.blocked_registries.join(", ")));
+    }
+    s
+}
+
+/// Docker: custom images are pulled onto this host's disk; there must be
+/// room for the largest one above the claim reserve, and earlier pulls
+/// must have been removed.
+async fn custom_images_docker(config: &Config, backend: &DockerBackend) -> Check {
+    let c = &config.custom_images;
+    if !c.enabled {
+        return check(
+            "custom images",
+            Status::Skip,
+            "disabled ([custom_images] enabled = false)",
+        );
+    }
+    let mut cached = Vec::new();
+    let mut cached_bytes = 0u64;
+    for (_, image) in backend.custom_records() {
+        let digest = image.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
+        if let Some(size) = backend.image_disk_size(&image, digest).await {
+            cached_bytes += size;
+            cached.push(image);
+        }
+    }
+    let root = if config.docker_root.exists() {
+        config.docker_root.as_path()
+    } else {
+        std::path::Path::new("/")
+    };
+    let free = free_disk(root).unwrap_or(0);
+    let need = config.min_free_disk_gb * 1_000_000_000 + c.max_unpacked_bytes();
+    let mut detail = format!(
+        "enabled: up to {} MiB compressed / {} MiB unpacked from {}; {} GB free, {} GB needed for the largest image above the {} GB reserve",
+        c.max_size_mb,
+        c.max_unpacked_bytes() >> 20,
+        registries(config),
+        free / 1_000_000_000,
+        need.div_ceil(1_000_000_000),
+        config.min_free_disk_gb,
+    );
+    if !cached.is_empty() {
+        detail.push_str(&format!(
+            "; {} custom image(s) still on disk ({} MB, removed by `distroproof-agent maintain`): {}",
+            cached.len(),
+            cached_bytes >> 20,
+            cached.join(", ")
+        ));
+    }
+    let status = if free < need || !cached.is_empty() {
+        Status::Warn
+    } else {
+        Status::Ok
+    };
+    check("custom images", status, detail)
 }
 
 /// Kubernetes: API access and RBAC, then a real test pod: start, /dp,
@@ -271,6 +339,22 @@ async fn kubernetes_checks(config: &Config, checks: &mut Vec<Check>) {
             "not used by the kubernetes backend",
         ));
     }
+    checks.push(if config.custom_images.enabled {
+        check(
+            "custom images",
+            Status::Ok,
+            format!(
+                "enabled from {}; the cluster pulls them with tests.imagePullSecrets (no size limit on this backend)",
+                registries(config)
+            ),
+        )
+    } else {
+        check(
+            "custom images",
+            Status::Skip,
+            "disabled (customImages.enabled = false)",
+        )
+    });
     let (pod, started) = test_pod(config, &backend).await;
     checks.push(pod);
     checks.push(if started {
