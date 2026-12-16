@@ -33,3 +33,48 @@ jobs:
         run: |
           DP_GIT_SHA=$(git rev-parse --short=12 HEAD) cargo build --release --locked -p distroproof-agent
           ./target/release/distroproof-agent version
+
+  chart:
+    name: helm lint and template
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint and render
+        run: |
+          chart=charts/distroproof-agent
+          helm lint "$chart" --strict --set agent.name=ci --set agent.token=ci
+          helm template t "$chart" --namespace distroproof --set agent.name=ci --set agent.token=ci > /tmp/default.yaml
+          helm template t "$chart" --namespace distroproof --set agent.name=ci --set agent.existingSecret=tok \
+            --set tests.runtimeClassName=gvisor --set tests.namespace=dp-tests --set networkPolicy.allowIPv6=true \
+            --set tests.dnsServers[0]=1.1.1.1 --set networkPolicy.blockedPorts=null > /tmp/options.yaml
+          if grep -q "kind: Secret" /tmp/options.yaml; then echo "Secret rendered with existingSecret"; exit 1; fi
+          grep -q "runtime_class = \"gvisor\"" /tmp/options.yaml
+          # The rendered config must parse.
+          for f in /tmp/default.yaml /tmp/options.yaml; do
+            awk '/config.toml: \|/{f=1;next} f&&/^[^ ]/{f=0} f' "$f" | sed 's/^    //' > "$f.toml"
+            grep -q 'backend = "kubernetes"' "$f.toml"
+          done
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Rendered config is accepted by the agent
+        run: |
+          cargo build --locked -p distroproof-agent
+          for f in /tmp/default.yaml.toml /tmp/options.yaml.toml; do
+            ./target/debug/distroproof-agent --config "$f" check-config
+          done
+
+  image:
+    name: container image builds
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          docker build --build-arg DP_GIT_SHA=$(git rev-parse --short=12 HEAD) -t agent:ci .
+          docker run --rm agent:ci version
