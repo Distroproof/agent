@@ -256,6 +256,7 @@ async fn dispatch(runner: Arc<Runner>, journal: Journal) {
                 runner.backend.name(),
                 runner.config.concurrency,
                 runner.config.custom_images.enabled,
+                runner.config.custom_images.internal_registries(),
             )),
             capacity: Some(runner.config.concurrency),
             disk_free_bytes: docker

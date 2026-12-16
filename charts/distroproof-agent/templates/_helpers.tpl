@@ -85,7 +85,7 @@ app.kubernetes.io/part-of: distroproof
   "limits" (dict "tmp_size" (toString .Values.tests.tmpSize))
   "telemetry" (dict "log_format" .Values.agent.logFormat "listen" (printf "0.0.0.0:%d" (int .Values.metrics.port)) "summary_seconds" 900)
   "kubernetes" $kube
-  "custom_images" (dict "enabled" (.Values.customImages.enabled | default false) "allowed_registries" (.Values.customImages.allowedRegistries | default list) "blocked_registries" (.Values.customImages.blockedRegistries | default list))
+  "custom_images" (dict "enabled" (.Values.customImages.enabled | default false) "allowed_registries" (.Values.customImages.allowedRegistries | default list) "blocked_registries" (.Values.customImages.blockedRegistries | default list) "allow_internal_registries" (.Values.customImages.allowInternalRegistries | default false))
   "distros" (include "distroproof-agent.stringMap" (required "distros must list at least one system" .Values.distros) | fromJson)
 -}}
 {{- toToml $config -}}

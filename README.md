@@ -233,6 +233,28 @@ A refusal is reported as `custom_image_refused`, `custom_image_too_large`
 or `custom_image_pull_failed` with the reason; the panel shows it and does
 not charge the test. On Docker only public images can be pulled.
 
+**Internal registries (your own runner).** With
+`allow_internal_registries = true` the agent also accepts images from your
+network: single-label hosts with a port (`registry:5000`), private names
+(`.internal`, `.local`, `.lan`, `.corp`, `.home.arpa`, `.svc`, ...) and
+private or CGNAT IP addresses (`10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`). It says so in each claim
+(`"agent": {"internal_registries": true}`), and the panel sends such
+systems only to your team's agents that do. The digest, `allowed_registries`
+and `blocked_registries` still apply; loopback, link-local (cloud metadata),
+`0.0.0.0`, public IP literals, `localhost` and metadata host names are
+always refused. On Docker the image is pulled by the host's daemon without
+the registry probe (configure its credentials or `insecure-registries`
+there); `max_unpacked_mb` and the disk reserve still apply. The Helm chart
+turns this on by default (`customImages.allowInternalRegistries`). Leave it
+off on a shared runner.
+
+```sh
+# registered in Distroproof as harbor.corp.internal/team/rhel9@sha256:<digest>
+helm upgrade --install distroproof-agent oci://ghcr.io/distroproof/charts/distroproof-agent \
+  --set customImages.allowInternalRegistries=true   # the default
+```
+
 ## Operate
 
 ```sh
@@ -413,8 +435,10 @@ mirrors, install scripts) like on any machine.
   digest) are pulled by the cluster with `tests.imagePullSecrets`, so they
   can be private (ECR, GHCR). `customImages.enabled` (default `true`)
   turns them on; `customImages.allowedRegistries` limits where they may
-  come from. Registries on IP addresses, `localhost`, single-label,
-  `.local` and `.internal` names are refused.
+  come from. Internal registries (`registry:5000`, `harbor.corp.internal`,
+  `.svc`, private IP addresses) are accepted by default
+  (`customImages.allowInternalRegistries`); loopback, link-local (cloud
+  metadata) and `localhost` are always refused.
 
 ### Troubleshooting
 

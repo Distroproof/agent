@@ -10,7 +10,13 @@
 //! - the reference parses and is pinned by digest (`name@sha256:<64 hex>`);
 //!   a tag alone is refused, because the panel resolved it already;
 //! - the registry host is a public DNS name: no IP literal, `localhost`,
-//!   single-label name, `.local` or `.internal`;
+//!   single-label name, `.local` or `.internal`. With
+//!   `allow_internal_registries` (a team's own runner, whose cluster or
+//!   host pulls inside the team's network) internal registries are
+//!   accepted too: single-label names (`registry:5000`), private suffixes
+//!   (`.internal`, `.local`, `.lan`, `.corp`, ...) and private or CGNAT IP
+//!   literals. Loopback, link-local (cloud metadata), unspecified and
+//!   known metadata host names are refused either way;
 //! - the host is not in `blocked_registries` and, when `allowed_registries`
 //!   is set, it is in it.
 //!
@@ -76,6 +82,9 @@ pub struct Reference {
     pub tag: Option<String>,
     /// The 64 lower-case hex digits of the sha256 digest.
     pub digest: String,
+    /// The registry is internal (see [`is_internal_registry`]); only
+    /// accepted with `allow_internal_registries`.
+    pub internal: bool,
 }
 
 impl Reference {
@@ -120,8 +129,14 @@ fn split_port(host: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Parse a reference. Only digest-pinned references are accepted.
+/// Parse a reference from a public registry. Only digest-pinned
+/// references are accepted.
 pub fn parse(reference: &str) -> Result<Reference, CustomImageError> {
+    parse_with(reference, false)
+}
+
+/// Parse a reference; `allow_internal` also accepts internal registries.
+pub fn parse_with(reference: &str, allow_internal: bool) -> Result<Reference, CustomImageError> {
     let refuse = |m: &str| Err(CustomImageError::refused(m.to_string()));
     if reference.is_empty() || reference.len() > 512 {
         return refuse("the image reference is empty or longer than 512 characters");
@@ -150,7 +165,7 @@ pub fn parse(reference: &str) -> Result<Reference, CustomImageError> {
         "index.docker.io" | "registry-1.docker.io" => DOCKER_HUB.to_string(),
         _ => registry,
     };
-    check_host(&registry)?;
+    let internal = check_host_with(&registry, allow_internal)?;
 
     // An optional tag after the last path component (ignored by runtimes
     // when a digest is given, kept for display).
@@ -190,59 +205,183 @@ pub fn parse(reference: &str) -> Result<Reference, CustomImageError> {
         repository,
         tag,
         digest: hex.to_string(),
+        internal,
     })
 }
 
-/// The registry must be a public DNS name.
-pub fn check_host(registry: &str) -> Result<(), CustomImageError> {
-    let refuse = |m: String| Err(CustomImageError::refused(m));
-    if registry.starts_with('[') {
-        return refuse(format!(
-            "registry {registry} is an IP address; use a public host name"
-        ));
+/// Suffixes of names that only resolve inside a network (RFC 6762, RFC
+/// 8375, ICANN's .internal and common corporate ones).
+pub const INTERNAL_SUFFIXES: &[&str] = &[
+    ".internal",
+    ".local",
+    ".lan",
+    ".corp",
+    ".home",
+    ".home.arpa",
+    ".intranet",
+    ".private",
+    ".localdomain",
+    ".cluster.local",
+    ".svc",
+];
+
+/// Cloud metadata services by name: refused even as internal registries.
+const METADATA_HOSTS: &[&str] = &[
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
+];
+
+/// How a registry host[:port] is classified, without any network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostClass {
+    /// A public DNS name.
+    Public,
+    /// Only reachable inside a network: single-label, a private suffix, a
+    /// private or CGNAT IP literal.
+    Internal,
+    /// Never a registry: the reason.
+    Refused(String),
+}
+
+/// A private (RFC 1918), CGNAT (100.64/10) or IPv6 unique-local address:
+/// an internal registry may be on one. Loopback, link-local (cloud
+/// metadata), unspecified, multicast and public addresses are not.
+pub fn is_internal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => internal_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => internal_v4(v4),
+            None => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        },
     }
-    let (host, port) = split_port(registry);
+}
+
+fn internal_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+}
+
+fn label_ok(l: &str) -> bool {
+    !l.is_empty()
+        && l.len() <= 63
+        && !l.starts_with('-')
+        && !l.ends_with('-')
+        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Classify a registry `host[:port]` (lower-case), by parsing only.
+pub fn classify_host(registry: &str) -> HostClass {
+    let refused = |m: String| HostClass::Refused(m);
+    let (host, port) = if let Some(rest) = registry.strip_prefix('[') {
+        // [v6] or [v6]:port
+        let Some((h, after)) = rest.split_once(']') else {
+            return refused(format!("registry {registry} is not a valid host name"));
+        };
+        let port = match after {
+            "" => None,
+            p => match p.strip_prefix(':') {
+                Some(p) => Some(p),
+                None => return refused(format!("registry {registry} is not a valid host name")),
+            },
+        };
+        let Ok(ip) = h.parse::<Ipv6Addr>() else {
+            return refused(format!("registry {registry} is not a valid IP address"));
+        };
+        (IpAddr::V6(ip).to_string(), port)
+    } else {
+        let (h, p) = split_port(registry);
+        (h.to_string(), p)
+    };
     if let Some(p) = port {
         if p.parse::<u16>().map_or(true, |p| p == 0) {
-            return refuse(format!("registry {registry} has an invalid port"));
+            return refused(format!("registry {registry} has an invalid port"));
         }
     }
-    if host.parse::<IpAddr>().is_ok() {
-        return refuse(format!(
-            "registry {registry} is an IP address; use a public host name"
+    let host = host.as_str();
+    if !registry.starts_with('[') && host.contains(':') {
+        return refused(format!(
+            "registry {registry} is not valid (write IPv6 addresses in brackets)"
         ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if is_internal_ip(ip) {
+            HostClass::Internal
+        } else if is_public_ip(ip) {
+            refused(format!(
+                "registry {registry} is a public IP address; use its host name"
+            ))
+        } else {
+            refused(format!(
+                "registry {registry} is a loopback, link-local or reserved address"
+            ))
+        };
     }
     if host == "localhost" || host.ends_with(".localhost") {
-        return refuse(format!("registry {registry} is a local address"));
+        return refused(format!("registry {registry} is a local address"));
     }
-    if !host.contains('.') {
-        return refuse(format!(
-            "registry {registry} is a single-label name; use a public, fully qualified host name"
+    if METADATA_HOSTS.contains(&host) {
+        return refused(format!(
+            "registry {registry} is a cloud metadata service, not a registry"
         ));
     }
-    for suffix in [".local", ".internal"] {
-        if host.ends_with(suffix) {
-            return refuse(format!(
-                "registry {registry} is a private name ({suffix}); this runner pulls from public registries only"
-            ));
-        }
+    if host.len() > 253 || !host.split('.').all(label_ok) {
+        return refused(format!("registry {registry} is not a valid host name"));
     }
-    let labels_ok = host.len() <= 253
-        && host.split('.').all(|l| {
-            !l.is_empty()
-                && l.len() <= 63
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
+    if !host.contains('.') || INTERNAL_SUFFIXES.iter().any(|s| host.ends_with(s)) {
+        return HostClass::Internal;
+    }
     let tld_alpha = host
         .rsplit('.')
         .next()
         .is_some_and(|t| t.bytes().any(|b| b.is_ascii_alphabetic()));
-    if !labels_ok || !tld_alpha {
-        return refuse(format!("registry {registry} is not a valid host name"));
+    if !tld_alpha {
+        return refused(format!("registry {registry} is not a valid host name"));
     }
-    Ok(())
+    HostClass::Public
+}
+
+/// Whether a registry host[:port] is internal (see [`classify_host`]).
+pub fn is_internal_registry(registry: &str) -> bool {
+    classify_host(registry) == HostClass::Internal
+}
+
+/// The registry must be a public DNS name.
+pub fn check_host(registry: &str) -> Result<(), CustomImageError> {
+    check_host_with(registry, false).map(|_| ())
+}
+
+/// The registry must be a public DNS name or, with `allow_internal`, an
+/// internal one. Ok(true): internal.
+pub fn check_host_with(registry: &str, allow_internal: bool) -> Result<bool, CustomImageError> {
+    match classify_host(registry) {
+        HostClass::Public => Ok(false),
+        HostClass::Internal if allow_internal => Ok(true),
+        HostClass::Internal => {
+            let (host, _) = split_port(registry);
+            let what = if registry.starts_with('[') || host.parse::<IpAddr>().is_ok() {
+                "a private IP address".to_string()
+            } else if !host.contains('.') {
+                "a single-label name".to_string()
+            } else {
+                let suffix = INTERNAL_SUFFIXES
+                    .iter()
+                    .filter(|s| host.ends_with(*s))
+                    .max_by_key(|s| s.len())
+                    .copied()
+                    .unwrap_or("");
+                format!("a private name ({suffix})")
+            };
+            Err(CustomImageError::refused(format!(
+                "registry {registry} is {what}; this runner pulls from public registries only ([custom_images] allow_internal_registries = false)"
+            )))
+        }
+        HostClass::Refused(m) => Err(CustomImageError::refused(m)),
+    }
 }
 
 /// A registry pattern from the config: `host`, `host:port` or
@@ -286,7 +425,7 @@ pub fn check(policy: &CustomImages, reference: &str) -> Result<Reference, Custom
             "custom images are disabled on this runner ([custom_images] enabled = false)",
         ));
     }
-    let r = parse(reference)?;
+    let r = parse_with(reference, policy.allow_internal_registries)?;
     if let Some(p) = policy
         .blocked_registries
         .iter()
@@ -920,6 +1059,135 @@ mod tests {
             .unwrap_err()
             .detail
             .contains("IP address"));
+    }
+
+    #[test]
+    fn classifies_registry_hosts() {
+        use HostClass::*;
+        for (host, want) in [
+            ("ghcr.io", Public),
+            ("registry.example.com:5000", Public),
+            ("123456789012.dkr.ecr.us-east-1.amazonaws.com", Public),
+            ("registry:5000", Internal),
+            ("harbor:443", Internal),
+            ("harbor.corp.internal", Internal),
+            ("harbor.corp.local", Internal),
+            ("registry.lan", Internal),
+            ("nexus.acme.corp:8443", Internal),
+            ("registry.home.arpa", Internal),
+            ("registry.kube-system.svc:5000", Internal),
+            ("registry.kube-system.svc.cluster.local:5000", Internal),
+            ("10.0.0.5", Internal),
+            ("10.0.0.5:5000", Internal),
+            ("172.16.3.4:5000", Internal),
+            ("192.168.1.10:5000", Internal),
+            ("100.64.1.2:5000", Internal),
+            ("[fd00::1]:5000", Internal),
+            ("[fd12:3456::1]", Internal),
+            ("[::ffff:10.0.0.1]:5000", Internal),
+        ] {
+            assert_eq!(classify_host(host), want, "{host}");
+        }
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:5000",
+            "0.0.0.0:5000",
+            "169.254.169.254",
+            "169.254.169.254:80",
+            "8.8.8.8",
+            "224.0.0.1",
+            "255.255.255.255",
+            "[::1]:5000",
+            "[::]:5000",
+            "[fe80::1]:5000",
+            "[2001:db8::1]",
+            "[2606:4700::1111]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:169.254.169.254]",
+            "fd00::1",
+            "localhost",
+            "localhost:5000",
+            "registry.localhost",
+            "metadata",
+            "metadata.google.internal",
+            "instance-data.ec2.internal",
+            "bad_host.example.com",
+            "-x.example.com",
+            "x-:5000",
+            "example.123",
+            "registry:0",
+            "registry:99999",
+            "[fd00::1",
+        ] {
+            assert!(
+                matches!(classify_host(host), Refused(_)),
+                "{host}: {:?}",
+                classify_host(host)
+            );
+        }
+    }
+
+    #[test]
+    fn internal_registries_need_the_switch() {
+        let refs = [
+            format!("registry:5000/team/img@sha256:{D}"),
+            format!("harbor.corp.internal/team/img@sha256:{D}"),
+            format!("harbor.corp.local:8443/team/img:1.2@sha256:{D}"),
+            format!("10.20.30.40:5000/team/img@sha256:{D}"),
+            format!("[fd00::5]:5000/team/img@sha256:{D}"),
+        ];
+        let mut p = policy();
+        for r in &refs {
+            let e = check(&p, r).unwrap_err();
+            assert_eq!(e.kind, FailureKind::CustomImageRefused, "{r}");
+            assert!(e.detail.contains("allow_internal_registries"), "{r}: {e}");
+        }
+        p.allow_internal_registries = true;
+        for r in &refs {
+            let got = check(&p, r).unwrap_or_else(|e| panic!("{r}: {e}"));
+            assert!(got.internal, "{r}");
+            assert_eq!(got.canonical(), *r, "{r}");
+        }
+        // Public registries are not internal, with or without the switch.
+        let public = check(&p, &format!("ghcr.io/acme/img@sha256:{D}")).unwrap();
+        assert!(!public.internal);
+
+        // Never, even with the switch: loopback, link-local / metadata,
+        // unspecified, public IP literals, localhost, metadata names.
+        for host in [
+            "127.0.0.1:5000",
+            "169.254.169.254",
+            "0.0.0.0:5000",
+            "[::1]:5000",
+            "[fe80::1]:5000",
+            "8.8.8.8:5000",
+            "localhost:5000",
+            "metadata.google.internal",
+        ] {
+            let r = format!("{host}/team/img@sha256:{D}");
+            let e = check(&p, &r).unwrap_err();
+            assert_eq!(e.kind, FailureKind::CustomImageRefused, "{host}");
+            assert!(
+                !e.detail.contains("allow_internal_registries"),
+                "{host}: {e}"
+            );
+        }
+
+        // Digest pinning still applies.
+        assert!(check(&p, "registry:5000/team/img:latest")
+            .unwrap_err()
+            .detail
+            .contains("not pinned by digest"));
+        // Allowed and blocked lists still apply.
+        p.blocked_registries = vec!["registry:5000".into()];
+        assert!(check(&p, &refs[0]).unwrap_err().detail.contains("blocked"));
+        p.blocked_registries = vec![];
+        p.allowed_registries = vec!["*.corp.internal".into()];
+        assert!(check(&p, &refs[1]).is_ok());
+        assert!(check(&p, &refs[0]).unwrap_err().detail.contains("not in"));
+        // Disabled custom images: refused before anything else.
+        p.enabled = false;
+        assert!(check(&p, &refs[1]).unwrap_err().detail.contains("disabled"));
     }
 
     #[test]

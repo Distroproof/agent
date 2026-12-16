@@ -54,6 +54,7 @@ the token (unless `agent.existingSecret`), a ConfigMap with the agent's
 | `tests.podLabels` | `{}` | Extra labels on test pods. |
 | `tests.podAnnotations` | `{}` | Extra annotations on test pods. |
 | `customImages.enabled` | `true` | Accept custom images (your own images registered in Distroproof, pinned by digest). The cluster pulls them with `tests.imagePullSecrets`. |
+| `customImages.allowInternalRegistries` | `true` | Also accept internal registries (`registry:5000`, `harbor.corp.internal`, `.local`, `.svc`, private IP addresses): your cluster pulls them inside your network. Loopback, link-local (cloud metadata) and `localhost` are always refused. |
 | `customImages.allowedRegistries` | `[]` | Registry hosts custom images may come from (`host`, `host:port`, `*.domain`). Empty: any registry with a public host name. |
 | `customImages.blockedRegistries` | `[]` | Registry hosts refused for custom images. |
 | `networkPolicy.enabled` | `true` | NetworkPolicy for test pods: no ingress, egress only to DNS and public addresses. Needs a CNI that enforces NetworkPolicy. |

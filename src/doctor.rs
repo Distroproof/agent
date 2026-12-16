@@ -233,6 +233,13 @@ fn registries(config: &Config) -> String {
     } else {
         c.allowed_registries.join(", ")
     };
+    if c.allow_internal_registries {
+        s.push_str(if c.allowed_registries.is_empty() {
+            " and internal registries"
+        } else {
+            " (internal registries allowed)"
+        });
+    }
     if !c.blocked_registries.is_empty() {
         s.push_str(&format!(" except {}", c.blocked_registries.join(", ")));
     }

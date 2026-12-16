@@ -49,12 +49,15 @@ jobs:
           helm template t "$chart" --namespace distroproof --set agent.name=ci --set agent.existingSecret=tok \
             --set tests.runtimeClassName=gvisor --set tests.namespace=dp-tests --set networkPolicy.allowIPv6=true \
             --set tests.dnsServers[0]=1.1.1.1 --set networkPolicy.blockedPorts=null \
-            --set customImages.enabled=false --set 'customImages.allowedRegistries[0]=*.amazonaws.com' > /tmp/options.yaml
+            --set customImages.enabled=false --set customImages.allowInternalRegistries=false \
+            --set 'customImages.allowedRegistries[0]=*.amazonaws.com' > /tmp/options.yaml
           if grep -q "kind: Secret" /tmp/options.yaml; then echo "Secret rendered with existingSecret"; exit 1; fi
           grep -q "runtime_class = \"gvisor\"" /tmp/options.yaml
-          # Custom images: on by default, off and restricted when set.
-          grep -A3 '\[custom_images\]' /tmp/default.yaml | grep -q 'enabled = true'
-          grep -A3 '\[custom_images\]' /tmp/options.yaml | grep -q 'enabled = false'
+          # Custom images: on (internal registries too) by default, off and restricted when set.
+          grep -A6 '\[custom_images\]' /tmp/default.yaml | grep -q '^ *enabled = true'
+          grep -A6 '\[custom_images\]' /tmp/default.yaml | grep -q 'allow_internal_registries = true'
+          grep -A6 '\[custom_images\]' /tmp/options.yaml | grep -q '^ *enabled = false'
+          grep -A6 '\[custom_images\]' /tmp/options.yaml | grep -q 'allow_internal_registries = false'
           grep -q '\*.amazonaws.com' /tmp/options.yaml
           # The rendered config must parse.
           for f in /tmp/default.yaml /tmp/options.yaml; do

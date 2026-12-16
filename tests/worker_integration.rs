@@ -715,6 +715,7 @@ async fn a_custom_image_runs_without_a_configured_system() {
     assert_eq!(steps(&r).len(), 2);
     let claim_body = body(&panel.requests("/claim").await[0]);
     assert_eq!(claim_body["agent"]["custom_images"], true);
+    assert_eq!(claim_body["agent"]["internal_registries"], false);
     // The distros list stays the configured systems.
     assert_eq!(claim_body["distros"], serde_json::json!(["ubuntu-24.04"]));
     let calls = h.backend.calls.custom.lock().unwrap().clone();
@@ -783,6 +784,44 @@ async fn custom_images_are_refused_when_disabled_or_not_pinned() {
         assert!(h.backend.calls.created.lock().unwrap().is_empty());
         h.stop().await;
     }
+}
+
+#[tokio::test]
+async fn internal_registries_run_when_the_agent_allows_them() {
+    let panel = Panel::start().await;
+    let image = format!("registry:5000/team/golden-rhel9@sha256:{DIGEST}");
+    panel.queue(custom_claim(&panel, 27, &image)).await;
+    panel.package(27, PACKAGE).await;
+    panel.result(27, 200).await;
+    let work = tempfile::tempdir().unwrap();
+    let h = Harness::start_with(&panel, FakeBackend::new(passing), work, |c| {
+        c.custom_images.enabled = true;
+        c.custom_images.allow_internal_registries = true;
+    });
+    let r = body(&panel.wait_for("/targets/27/result", 1).await[0]);
+    assert!(r["failure"].is_null(), "{r}");
+    let claim_body = body(&panel.requests("/claim").await[0]);
+    assert_eq!(claim_body["agent"]["internal_registries"], true);
+    assert_eq!(
+        h.backend.calls.custom.lock().unwrap().clone(),
+        vec![format!("prepare {image}"), format!("release {image}")]
+    );
+    h.stop().await;
+
+    // Metadata addresses stay refused with the switch on.
+    let panel = Panel::start().await;
+    let image = format!("169.254.169.254/team/x@sha256:{DIGEST}");
+    panel.queue(custom_claim(&panel, 28, &image)).await;
+    panel.result(28, 200).await;
+    let work = tempfile::tempdir().unwrap();
+    let h = Harness::start_with(&panel, FakeBackend::new(passing), work, |c| {
+        c.custom_images.enabled = true;
+        c.custom_images.allow_internal_registries = true;
+    });
+    let r = body(&panel.wait_for("/targets/28/result", 1).await[0]);
+    assert_eq!(r["failure"]["kind"], "custom_image_refused");
+    assert!(h.backend.calls.custom.lock().unwrap().is_empty());
+    h.stop().await;
 }
 
 #[tokio::test]

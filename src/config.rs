@@ -175,6 +175,11 @@ pub struct CustomImages {
     pub allowed_registries: Vec<String>,
     /// Registry hosts refused even when allowed.
     pub blocked_registries: Vec<String>,
+    /// Also accept internal registries (`registry:5000`, `.internal`,
+    /// `.local`, private IP addresses): for a team's own runner, whose
+    /// host or cluster pulls inside the team's network. Loopback,
+    /// link-local and metadata addresses stay refused.
+    pub allow_internal_registries: bool,
 }
 
 impl Default for CustomImages {
@@ -185,7 +190,15 @@ impl Default for CustomImages {
             max_unpacked_mb: 0,
             allowed_registries: Vec::new(),
             blocked_registries: Vec::new(),
+            allow_internal_registries: false,
         }
+    }
+}
+
+impl CustomImages {
+    /// Internal registries are accepted (custom images on, and allowed).
+    pub fn internal_registries(&self) -> bool {
+        self.enabled && self.allow_internal_registries
     }
 }
 
@@ -741,6 +754,7 @@ mod tests {
         let base = "api_url='https://x'\nname='r'\n";
         let c = Config::parse(&format!("{base}[distros]\na='b'\n")).unwrap();
         assert!(!c.custom_images.enabled);
+        assert!(!c.custom_images.allow_internal_registries);
         assert_eq!(c.custom_images.max_bytes(), 2048 << 20);
         assert_eq!(c.custom_images.max_unpacked_bytes(), 3 * (2048 << 20));
         let c = Config::parse(&format!(
@@ -750,6 +764,12 @@ mod tests {
         assert!(c.custom_images.enabled);
         assert_eq!(c.custom_images.max_unpacked_bytes(), 500 << 20);
         assert_eq!(c.custom_images.allowed_registries.len(), 2);
+        assert!(!c.custom_images.internal_registries());
+        let c = Config::parse(&format!(
+            "{base}[custom_images]\nenabled=true\nallow_internal_registries=true\nallowed_registries=['registry:5000','*.corp.internal','10.1.2.3:5000']\n[distros]\na='b'\n"
+        ))
+        .unwrap();
+        assert!(c.custom_images.internal_registries());
         for bad in [
             "max_size_mb=0",
             "max_size_mb=10\nmax_unpacked_mb=5",

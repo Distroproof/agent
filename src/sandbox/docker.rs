@@ -278,12 +278,14 @@ impl DockerBackend {
         inspect.max(listed)
     }
 
-    async fn pull_custom(&self, r: &Reference, budget: Duration) -> Result<(), CustomImageError> {
-        let image = r.canonical();
-        if self.has_image(&image).await.ok().flatten().is_some() {
-            tracing::info!(image = %image, "custom image already present");
-            return Ok(());
-        }
+    /// Size and platform from the registry, before the pull (public
+    /// registries only).
+    async fn probe_custom(
+        &self,
+        r: &Reference,
+        image: &str,
+        floor: u64,
+    ) -> Result<(), CustomImageError> {
         let platform = crate::api::platform();
         let http = custom_image::probe_client(Duration::from_secs(30))?;
         let probe = tokio::time::timeout(
@@ -307,7 +309,6 @@ impl DockerBackend {
                 mib(max)
             )));
         }
-        let floor = self.min_free_disk_gb * 1_000_000_000;
         if let Some(free) = self.free_bytes() {
             // Unpacked images are usually 2-3 times their compressed size.
             if free < floor.saturating_add(probe.compressed_bytes.saturating_mul(3)) {
@@ -317,7 +318,30 @@ impl DockerBackend {
                 )));
             }
         }
+        Ok(())
+    }
 
+    async fn pull_custom(&self, r: &Reference, budget: Duration) -> Result<(), CustomImageError> {
+        let image = r.canonical();
+        if self.has_image(&image).await.ok().flatten().is_some() {
+            tracing::info!(image = %image, "custom image already present");
+            return Ok(());
+        }
+        let floor = self.min_free_disk_gb * 1_000_000_000;
+        if r.internal {
+            // An internal registry (allow_internal_registries): this host's
+            // daemon pulls it inside the team's network. No registry probe
+            // (it may be plain http or need the daemon's credentials); the
+            // pull is bounded by the disk reserve and max_unpacked_mb.
+            tracing::info!(image = %image, "custom image from an internal registry, not probed");
+            if self.free_bytes().is_some_and(|f| f < floor) {
+                return Err(CustomImageError::pull_failed(
+                    "the runner has too little free disk space for a custom image right now",
+                ));
+            }
+        } else {
+            self.probe_custom(r, &image, floor).await?;
+        }
         std::fs::create_dir_all(&self.custom_dir)
             .and_then(|_| std::fs::write(self.record_path(&image), format!("{image}\n")))
             .map_err(|e| {

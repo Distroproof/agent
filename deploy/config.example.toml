@@ -90,7 +90,7 @@ summary_seconds = 900
 # backend = "kubernetes" only. The Helm chart fills this in from its values.
 # [kubernetes]
 # namespace = ""                     # empty: the agent's own namespace
-# stage_image = "ghcr.io/distroproof/agent:0.3.0"   # required: the agent's image
+# stage_image = "ghcr.io/distroproof/agent:0.3.1"   # required: the agent's image
 # runtime_class = "gvisor"           # empty: the cluster default
 # image_pull_policy = "Always"       # or IfNotPresent / Never (air-gapped)
 # image_pull_secrets = []
@@ -115,12 +115,20 @@ summary_seconds = 900
 # localhost, single-label, .local and .internal names, and (docker) images
 # over max_size_mb compressed or without a linux image for this host's
 # platform. Pulled custom images are removed after their test.
+# allow_internal_registries = true (your own runner only) also accepts
+# internal registries: registry:5000, harbor.corp.internal, .local, .lan,
+# .corp, .svc and private IP addresses (10/8, 172.16/12, 192.168/16,
+# 100.64/10, fc00::/7). They are pulled without the registry probe (docker:
+# max_unpacked_mb and the disk reserve still apply). Loopback, link-local
+# (cloud metadata), 0.0.0.0, public IP addresses and localhost are always
+# refused.
 [custom_images]
 enabled = false
 max_size_mb = 2048                   # compressed, checked before the pull
 # max_unpacked_mb = 6144             # default 3 x max_size_mb, checked after the pull
 allowed_registries = []              # e.g. ["ghcr.io", "*.amazonaws.com"]; empty: any public registry
 blocked_registries = []
+allow_internal_registries = false
 
 # System key (as the panel names it) -> container image. A claim must name
 # exactly this image, so the panel cannot make the agent run other images.

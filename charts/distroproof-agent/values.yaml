@@ -75,10 +75,15 @@ tests:
 # image in ECR, GHCR or Docker Hub) registered in Distroproof as test
 # systems "based on" a known system. The panel sends them pinned by
 # digest; the cluster pulls them with tests.imagePullSecrets. The agent
-# refuses references without a digest and registries on IP addresses,
-# localhost, single-label, .local or .internal names.
+# refuses references without a digest, and registries on loopback,
+# link-local (cloud metadata) or public IP addresses and localhost.
 customImages:
   enabled: true
+  # Internal registries: your cluster pulls inside your network, so images
+  # may come from registry:5000, harbor.corp.internal, *.local, *.svc or a
+  # private IP address (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7).
+  # Set false to accept public registries only.
+  allowInternalRegistries: true
   # Registry hosts custom images may come from, e.g.
   # ["123456789012.dkr.ecr.us-east-1.amazonaws.com", "ghcr.io",
   # "*.example.com"]. Empty: any public registry.

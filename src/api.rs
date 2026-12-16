@@ -313,16 +313,26 @@ pub struct AgentSelf {
     pub capacity: usize,
     /// Accepts custom-image targets (`[custom_images] enabled`).
     pub custom_images: bool,
+    /// Accepts custom images from internal registries (`[custom_images]
+    /// allow_internal_registries`, with custom images enabled). Since
+    /// 0.3.1; the panel treats a missing flag as false.
+    pub internal_registries: bool,
 }
 
 impl AgentSelf {
-    pub fn new(backend: &str, capacity: usize, custom_images: bool) -> Self {
+    pub fn new(
+        backend: &str,
+        capacity: usize,
+        custom_images: bool,
+        internal_registries: bool,
+    ) -> Self {
         Self {
             version: version::VERSION.to_string(),
             backend: backend.to_string(),
             platform: platform().to_string(),
             capacity,
             custom_images,
+            internal_registries: custom_images && internal_registries,
         }
     }
 }
@@ -706,12 +716,15 @@ mod tests {
     #[test]
     fn claim_status_carries_the_agent_object() {
         let status = ClaimStatus {
-            agent: Some(AgentSelf::new("kubernetes", 2, true)),
+            agent: Some(AgentSelf::new("kubernetes", 2, true, true)),
             capacity: Some(2),
             ..ClaimStatus::default()
         };
         let v = serde_json::to_value(&status).unwrap();
         assert_eq!(v["agent"]["custom_images"], true);
+        assert_eq!(v["agent"]["internal_registries"], true);
+        let off = serde_json::to_value(AgentSelf::new("docker", 1, false, true)).unwrap();
+        assert_eq!(off["internal_registries"], false);
         assert_eq!(v["agent"]["backend"], "kubernetes");
         assert_eq!(v["agent"]["capacity"], 2);
         assert_eq!(v["agent"]["version"], version::VERSION);
