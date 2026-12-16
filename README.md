@@ -318,7 +318,9 @@ What is in place by default:
   service environment variables; seccomp `RuntimeDefault`; no privilege
   escalation; capabilities: Docker's default set minus `NET_RAW`, `MKNOD`
   and `AUDIT_WRITE` (package managers need the rest); cpu, memory and
-  ephemeral-storage limits (`tests.resources`, enforced by the kubelet);
+  ephemeral-storage limits (`tests.resources`, enforced by the kubelet;
+  the chart's default requests are small, so a test pod fits on a 2-vCPU
+  node);
   `activeDeadlineSeconds` as a backstop. The pod meets Pod Security
   "baseline".
 - A NetworkPolicy (`networkPolicy.enabled`, default on): no ingress to
@@ -397,8 +399,11 @@ kubectl auth can-i create pods/exec -n distroproof --as=system:serviceaccount:di
   equivalent Role, or `tests.namespace` points to another namespace than
   the Role.
 - Test pods `Pending` with `Insufficient cpu/memory`: lower
-  `tests.resources` or `agent.concurrency`, or add nodes; the test fails
-  after 3 x `container_start` (6 minutes) unscheduled.
+  `tests.resources.requests` or `agent.concurrency`, or add nodes. The
+  test fails with the scheduler's message (`0/1 nodes are available: 1
+  Insufficient cpu`) once the pod has been unschedulable for
+  `tests.scheduleTimeout` seconds (default 30; raise it when a cluster
+  autoscaler adds nodes on demand), and the doctor reports it at once.
 - `ErrImagePull`: the node cannot pull the test image (registry access,
   rate limits, `tests.imagePullSecrets`).
 - Pods refused with `violates PodSecurity "restricted"`: label the test

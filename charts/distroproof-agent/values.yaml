@@ -35,13 +35,23 @@ tests:
   # RuntimeClass of the test pods, e.g. "gvisor" (recommended: test code
   # then never talks to the node's kernel). Empty: the cluster default.
   runtimeClassName: ""
-  # Resources of the test container. Requests default to the limits.
+  # Resources of the test container. Small requests let a test pod
+  # schedule on a small node (2 vCPU); the limits cap what one test may
+  # use. Raise the requests for guaranteed room per test.
   resources:
     limits:
       cpu: "2"
       memory: 2Gi
       ephemeral-storage: 10Gi
-    requests: {}
+    requests:
+      cpu: 250m
+      memory: 256Mi
+      ephemeral-storage: 1Gi
+  # Seconds a test pod may stay unschedulable (no node has room or matches
+  # nodeSelector/tolerations) before the test fails with the scheduler's
+  # message. Raise it (e.g. 600) when a cluster autoscaler adds nodes on
+  # demand.
+  scheduleTimeout: 30
   # Size of the tmpfs at /tmp in test pods (counts towards memory).
   tmpSize: 1Gi
   nodeSelector: {}

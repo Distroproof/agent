@@ -202,6 +202,11 @@ pub struct Kubernetes {
     /// root in the pod is an unprivileged uid on the node. Needs Kubernetes
     /// 1.33+ (or the UserNamespacesSupport gate) and node support.
     pub user_namespace: bool,
+    /// Seconds a test pod may stay unschedulable (the scheduler found no
+    /// node: not enough cpu or memory, a node selector or taint that no
+    /// node matches) before the target fails with the scheduler's message.
+    /// Raise it when a cluster autoscaler adds nodes on demand.
+    pub schedule_timeout: u64,
     /// Extra labels and annotations on every test pod.
     pub pod_labels: BTreeMap<String, String>,
     pub pod_annotations: BTreeMap<String, String>,
@@ -227,6 +232,7 @@ impl Default for Kubernetes {
             image_pull_secrets: Vec::new(),
             image_pull_policy: "Always".into(),
             user_namespace: false,
+            schedule_timeout: 30,
             pod_labels: BTreeMap::new(),
             pod_annotations: BTreeMap::new(),
         }
@@ -637,6 +643,7 @@ mod tests {
         assert_eq!(c.kubernetes.runtime_class, "gvisor");
         assert_eq!(c.kubernetes.image_pull_policy, "Always");
         assert_eq!(c.kubernetes.limits["memory"], "2Gi");
+        assert_eq!(c.kubernetes.schedule_timeout, 30);
         let limits = c.effective_limits();
         assert_eq!(
             (

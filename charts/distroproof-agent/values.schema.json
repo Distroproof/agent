@@ -64,6 +64,7 @@
             }
           ]
         },
+        "scheduleTimeout": { "type": "integer", "minimum": 1, "maximum": 86400 },
         "tmpSize": { "type": "string", "pattern": "^[0-9]+([KMG]i?|[kmg])?$" },
         "nodeSelector": { "$ref": "#/definitions/stringMap" },
         "tolerations": { "$ref": "#/definitions/list" },

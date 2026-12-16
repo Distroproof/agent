@@ -18,9 +18,14 @@ use std::time::Duration;
 
 use distroproof_agent::config::Config;
 use distroproof_agent::sandbox::kubernetes::KubernetesBackend;
-use distroproof_agent::sandbox::{Backend, ExecRequest, SandboxSpec};
+use distroproof_agent::sandbox::{Backend, ExecRequest, SandboxError, SandboxSpec};
 
 fn config() -> Config {
+    config_with("")
+}
+
+/// The test config with extra lines at the end of [kubernetes].
+fn config_with(extra: &str) -> Config {
     let stage =
         std::env::var("DP_STAGE_IMAGE").unwrap_or_else(|_| "ghcr.io/distroproof/agent:dev".into());
     let ns = std::env::var("DP_TEST_NAMESPACE").unwrap_or_else(|_| "distroproof-test".into());
@@ -33,6 +38,7 @@ backend = "kubernetes"
 namespace = "{ns}"
 stage_image = "{stage}"
 image_pull_policy = "IfNotPresent"
+{extra}
 [kubernetes.limits]
 cpu = "1"
 memory = "512Mi"
@@ -278,5 +284,40 @@ async fn a_missing_image_fails_fast() {
         backend.janitor().await.unwrap(),
         0,
         "the failed pod was removed"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a Kubernetes cluster"]
+async fn an_unschedulable_pod_fails_fast_with_the_schedulers_message() {
+    // A node selector that no node matches.
+    let backend = KubernetesBackend::new(&config_with(
+        "schedule_timeout = 5\nnode_selector = { \"distroproof.com/none\" = \"x\" }",
+    ))
+    .await
+    .expect("client");
+    let dir = staged();
+    let spec = SandboxSpec {
+        target_id: 9_002,
+        image: images()[0].clone(),
+        max_duration: t(600),
+    };
+    let started = std::time::Instant::now();
+    let err = match backend.create(&spec, dir.path()).await {
+        Ok(_) => panic!("started"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, SandboxError::Unschedulable { .. }), "{err:?}");
+    let text = err.to_string();
+    assert!(
+        text.contains("could not schedule") && text.contains("nodes are available"),
+        "{text}"
+    );
+    assert!(started.elapsed() < t(30), "{:?}", started.elapsed());
+    tokio::time::sleep(t(2)).await;
+    assert_eq!(
+        backend.janitor().await.unwrap(),
+        0,
+        "the unschedulable pod was removed"
     );
 }

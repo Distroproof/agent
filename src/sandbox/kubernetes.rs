@@ -486,8 +486,8 @@ pub fn pod_progress(pod: &Pod) -> String {
     parts.join("; ")
 }
 
-/// The scheduler found no node for the pod (yet).
-pub fn unschedulable(pod: &Pod) -> bool {
+/// The pod is not scheduled (yet), for any reason (also scheduling gates).
+pub fn not_scheduled(pod: &Pod) -> bool {
     pod.status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())
@@ -495,6 +495,37 @@ pub fn unschedulable(pod: &Pod) -> bool {
             c.iter()
                 .any(|c| c.type_ == "PodScheduled" && c.status == "False")
         })
+}
+
+/// The scheduler's message when it found no node that fits the pod
+/// (`PodScheduled=False`, reason `Unschedulable`), e.g. "0/1 nodes are
+/// available: 1 Insufficient cpu."
+pub fn unschedulable(pod: &Pod) -> Option<String> {
+    let c = pod
+        .status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|c| c.type_ == "PodScheduled" && c.status == "False")?;
+    (c.reason.as_deref() == Some("Unschedulable")).then(|| {
+        c.message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("no node fits the pod")
+            .to_string()
+    })
+}
+
+/// What a target reports when its pod stayed unschedulable.
+pub fn unschedulable_detail(message: &str, waited: Duration) -> String {
+    format!(
+        "the cluster could not schedule the test pod within {}s: {message} \
+         (check tests.resources.requests, nodeSelector and tolerations; \
+         raise tests.scheduleTimeout when an autoscaler adds nodes)",
+        waited.as_secs()
+    )
 }
 
 pub fn stage_running(pod: &Pod) -> bool {
@@ -632,6 +663,7 @@ pub struct KubernetesBackend {
     settings: PodSettings,
     agent_label: String,
     timeouts: Timeouts,
+    schedule_timeout: Duration,
 }
 
 impl KubernetesBackend {
@@ -658,6 +690,7 @@ impl KubernetesBackend {
             agent_label: agent_label(&settings.agent_name),
             settings,
             timeouts: config.timeouts.clone(),
+            schedule_timeout: Duration::from_secs(config.kubernetes.schedule_timeout),
         })
     }
 
@@ -745,17 +778,21 @@ impl KubernetesBackend {
     }
 
     /// Poll the pod until `done` says so, `failed` finds a reason, or the
-    /// deadline passes.
+    /// deadline passes. A pod the scheduler cannot place fails once
+    /// `schedule_by` passed (with the scheduler's message); one that is
+    /// unscheduled for another reason (scheduling gates) gets more room.
     async fn wait(
         &self,
         name: &str,
+        created: Instant,
         deadline: Instant,
         what: &str,
         done: impl Fn(&Pod) -> bool,
     ) -> Result<Pod, SandboxError> {
         let mut last;
-        // Room for a cluster autoscaler to add a node, not for an image pull.
-        let schedule_by = Instant::now() + Duration::from_secs(self.timeouts.container_start * 3);
+        let schedule_by = created + self.schedule_timeout;
+        let gated_by = created
+            + Duration::from_secs(self.timeouts.container_start * 3).max(self.schedule_timeout);
         loop {
             match tokio::time::timeout(self.api_timeout(), self.pods.get(name)).await {
                 Ok(Ok(pod)) => {
@@ -768,8 +805,16 @@ impl KubernetesBackend {
                             detail: why,
                         });
                     }
+                    let now = Instant::now();
+                    if let Some(message) = unschedulable(&pod) {
+                        if now >= schedule_by {
+                            return Err(SandboxError::Unschedulable {
+                                detail: unschedulable_detail(&message, now - created),
+                            });
+                        }
+                    }
                     last = pod_progress(&pod);
-                    if Instant::now() >= schedule_by && unschedulable(&pod) {
+                    if now >= gated_by && not_scheduled(&pod) {
                         return Err(SandboxError::Command {
                             command: what.into(),
                             detail: format!("not scheduled: {last}"),
@@ -858,17 +903,18 @@ impl KubernetesBackend {
     async fn start(
         &self,
         name: &str,
+        created: Instant,
         spec: &SandboxSpec,
         host_dir: &Path,
     ) -> Result<Option<ImageInfo>, SandboxError> {
         // Image pulls happen while the pod starts.
         let start = Duration::from_secs(self.timeouts.image_pull + self.timeouts.container_start);
-        let deadline = Instant::now() + start;
-        self.wait(name, deadline, "start test pod", stage_running)
+        let deadline = created + start;
+        self.wait(name, created, deadline, "start test pod", stage_running)
             .await?;
         self.stage(name, host_dir).await?;
         let pod = self
-            .wait(name, deadline, "start test pod", test_running)
+            .wait(name, created, deadline, "start test pod", test_running)
             .await?;
         Ok(image_info(&pod, &spec.image))
     }
@@ -969,6 +1015,7 @@ impl Backend for KubernetesBackend {
             rand::random::<u32>() & 0xff_ffff
         );
         let pod = pod_manifest(&name, spec, &self.settings);
+        let created = Instant::now();
         tokio::time::timeout(
             self.api_timeout(),
             self.pods.create(&PostParams::default(), &pod),
@@ -985,7 +1032,7 @@ impl Backend for KubernetesBackend {
             image: None,
             api_timeout: self.api_timeout(),
         };
-        match self.start(&sandbox.name, spec, host_dir).await {
+        match self.start(&sandbox.name, created, spec, host_dir).await {
             Ok(image) => {
                 sandbox.image = image;
                 Ok(Box::new(sandbox))
@@ -1461,9 +1508,41 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(start_failure(&pending), None);
-        assert!(unschedulable(&pending));
-        assert!(!unschedulable(&pod));
+        assert_eq!(
+            unschedulable(&pending).as_deref(),
+            Some("0/3 nodes are available: 3 Insufficient memory.")
+        );
+        assert!(not_scheduled(&pending));
+        assert_eq!(unschedulable(&pod), None);
+        assert!(!not_scheduled(&pod));
         assert!(pod_progress(&pending).contains("Insufficient memory"));
+
+        // Scheduling gates are not the scheduler's verdict.
+        let gated: Pod = serde_json::from_value(serde_json::json!({
+            "status": {"phase": "Pending", "conditions": [{
+                "type": "PodScheduled", "status": "False", "reason": "SchedulingGated",
+                "message": "Scheduling is blocked due to non-empty scheduling gates"
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(unschedulable(&gated), None);
+        assert!(not_scheduled(&gated));
+        let bare: Pod = serde_json::from_value(serde_json::json!({
+            "status": {"phase": "Pending", "conditions": [{
+                "type": "PodScheduled", "status": "False", "reason": "Unschedulable"
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(
+            unschedulable(&bare).as_deref(),
+            Some("no node fits the pod")
+        );
+        let detail = unschedulable_detail(
+            "0/1 nodes are available: 1 Insufficient cpu.",
+            Duration::from_secs(30),
+        );
+        assert!(detail.contains("within 30s: 0/1 nodes are available: 1 Insufficient cpu."));
+        assert!(detail.contains("tests.scheduleTimeout"));
 
         let running: Pod = serde_json::from_value(serde_json::json!({
             "status": {"phase": "Running", "containerStatuses": [{

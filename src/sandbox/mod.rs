@@ -50,6 +50,10 @@ true
 pub enum SandboxError {
     #[error("{command} failed: {detail}")]
     Command { command: String, detail: String },
+    /// No node can run the test system (Kubernetes: the scheduler's
+    /// verdict, held for the schedule timeout).
+    #[error("{detail}")]
+    Unschedulable { detail: String },
     #[error("{command} did not finish within {seconds}s")]
     Timeout { command: String, seconds: u64 },
     #[error("could not run {command}: {source}")]

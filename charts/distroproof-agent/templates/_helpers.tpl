@@ -69,6 +69,7 @@ app.kubernetes.io/part-of: distroproof
   "image_pull_secrets" (.Values.tests.imagePullSecrets | default list)
   "image_pull_policy" .Values.tests.imagePullPolicy
   "user_namespace" .Values.tests.userNamespace
+  "schedule_timeout" (int .Values.tests.scheduleTimeout)
   "pod_labels" (include "distroproof-agent.stringMap" (.Values.tests.podLabels | default dict) | fromJson)
   "pod_annotations" (include "distroproof-agent.stringMap" (.Values.tests.podAnnotations | default dict) | fromJson)
 -}}
@@ -117,4 +118,13 @@ app.kubernetes.io/part-of: distroproof
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{/* "cpu 250m, memory 256Mi" from a resource map (NOTES). */}}
+{{- define "distroproof-agent.resourceList" -}}
+{{- $parts := list -}}
+{{- range $k, $v := . -}}
+{{- $parts = append $parts (printf "%s %v" $k $v) -}}
+{{- end -}}
+{{- join ", " $parts -}}
 {{- end -}}

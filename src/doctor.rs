@@ -271,8 +271,18 @@ async fn kubernetes_checks(config: &Config, checks: &mut Vec<Check>) {
             "not used by the kubernetes backend",
         ));
     }
-    checks.push(test_pod(config, &backend).await);
-    checks.push(k8s_egress(config, &backend).await);
+    let (pod, started) = test_pod(config, &backend).await;
+    checks.push(pod);
+    checks.push(if started {
+        k8s_egress(config, &backend).await
+    } else {
+        // Another pod would wait for the same problem again.
+        check(
+            "egress filter",
+            Status::Skip,
+            "skipped: the test pod did not start (see above)",
+        )
+    });
 }
 
 /// An image the probes can use: bash and timeout (Debian/Ubuntu), a
@@ -291,16 +301,22 @@ fn probe_image(config: &Config) -> String {
         .unwrap_or_else(|| "debian:12".into())
 }
 
-async fn test_pod(config: &Config, backend: &KubernetesBackend) -> Check {
+/// The check, and whether a test pod could start at all (the egress probe
+/// needs another one).
+async fn test_pod(config: &Config, backend: &KubernetesBackend) -> (Check, bool) {
     let image = probe_image(config);
     let dir = std::env::temp_dir().join(format!("distroproof-doctor-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = std::fs::create_dir_all(&dir)
         .and_then(|_| std::fs::write(dir.join("doctor.txt"), b"distroproof doctor\n"))
     {
-        return check("test pod", Status::Fail, format!("temp dir: {e}"));
+        return (
+            check("test pod", Status::Fail, format!("temp dir: {e}")),
+            false,
+        );
     }
     let started = Instant::now();
+    let mut pod_started = false;
     let spec = SandboxSpec {
         target_id: 0,
         image: image.clone(),
@@ -311,6 +327,7 @@ async fn test_pod(config: &Config, backend: &KubernetesBackend) -> Check {
             .create(&spec, &dir)
             .await
             .map_err(|e| e.to_string())?;
+        pod_started = true;
         let outcome = async {
             let t = Duration::from_secs(60);
             let out = sandbox
@@ -342,7 +359,7 @@ async fn test_pod(config: &Config, backend: &KubernetesBackend) -> Check {
     }
     .await;
     let _ = std::fs::remove_dir_all(&dir);
-    match result {
+    let check = match result {
         Ok(digest) => check(
             "test pod",
             Status::Ok,
@@ -352,7 +369,8 @@ async fn test_pod(config: &Config, backend: &KubernetesBackend) -> Check {
             ),
         ),
         Err(e) => check("test pod", Status::Fail, format!("{image}: {e}")),
-    }
+    };
+    (check, pod_started)
 }
 
 /// Egress from a real test pod. Enforcement depends on the cluster's CNI

@@ -1,5 +1,7 @@
 The Distroproof agent "{{ .Values.agent.name }}" is installed in namespace {{ .Release.Namespace }}.
 Test pods run in namespace {{ include "distroproof-agent.testNamespace" . }}{{ with .Values.tests.runtimeClassName }} with RuntimeClass {{ . }}{{ end }}.
+Each test pod requests {{ include "distroproof-agent.resourceList" (.Values.tests.resources.requests | default .Values.tests.resources.limits) }} and is limited to {{ include "distroproof-agent.resourceList" .Values.tests.resources.limits }};
+a pod that no node can take fails its test after {{ .Values.tests.scheduleTimeout }}s (tests.scheduleTimeout).
 
 1. Check that the runner turns "online" in Distroproof: Settings > Runners
    (it shows up within a minute of the agent's first claim).

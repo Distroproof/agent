@@ -42,7 +42,8 @@ the token (unless `agent.existingSecret`), a ConfigMap with the agent's
 | `tests.namespace` | release namespace | Namespace of the test pods. Must exist; the Role and NetworkPolicy are created there. |
 | `tests.runtimeClassName` | `""` | RuntimeClass of the test pods, e.g. `gvisor` (recommended). Empty: cluster default. |
 | `tests.resources.limits` | `cpu: 2`, `memory: 2Gi`, `ephemeral-storage: 10Gi` | Limits of the test container (`cpu`, `memory`, `ephemeral-storage`; `memory` required). |
-| `tests.resources.requests` | `{}` | Requests of the test container; default: the limits. |
+| `tests.resources.requests` | `cpu: 250m`, `memory: 256Mi`, `ephemeral-storage: 1Gi` | Requests of the test container: small, so a test pod fits on a 2-vCPU node. `{}`: the limits. |
+| `tests.scheduleTimeout` | `30` | Seconds a test pod may stay unschedulable before the test fails with the scheduler's message (e.g. `0/1 nodes are available: 1 Insufficient cpu`). Raise it (e.g. `600`) when a cluster autoscaler adds nodes on demand. |
 | `tests.tmpSize` | `1Gi` | Size of the memory-backed `/tmp` in test pods (counts towards memory). |
 | `tests.nodeSelector` | `{}` | Node labels for test pods (a dedicated pool, `kubernetes.io/arch`). |
 | `tests.tolerations` | `[]` | Tolerations of test pods. |

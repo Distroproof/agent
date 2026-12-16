@@ -90,17 +90,18 @@ summary_seconds = 900
 # backend = "kubernetes" only. The Helm chart fills this in from its values.
 # [kubernetes]
 # namespace = ""                     # empty: the agent's own namespace
-# stage_image = "ghcr.io/distroproof/agent:0.2.0"   # required: the agent's image
+# stage_image = "ghcr.io/distroproof/agent:0.2.1"   # required: the agent's image
 # runtime_class = "gvisor"           # empty: the cluster default
 # image_pull_policy = "Always"       # or IfNotPresent / Never (air-gapped)
 # image_pull_secrets = []
 # user_namespace = false             # hostUsers: false (Kubernetes 1.33+)
+# schedule_timeout = 30              # seconds unschedulable before the test fails
 # node_selector = { pool = "tests" }
 # [kubernetes.limits]                # cpu, memory, ephemeral-storage
 # cpu = "2"
 # memory = "2Gi"
 # ephemeral-storage = "10Gi"
-# [kubernetes.requests]              # default: the limits
+# [kubernetes.requests]              # default: the limits (the chart: 250m, 256Mi, 1Gi)
 # [[kubernetes.tolerations]]
 # key = "dedicated"
 # operator = "Equal"
