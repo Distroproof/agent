@@ -210,7 +210,8 @@ pub fn parse_with(reference: &str, allow_internal: bool) -> Result<Reference, Cu
 }
 
 /// Suffixes of names that only resolve inside a network (RFC 6762, RFC
-/// 8375, ICANN's .internal and common corporate ones).
+/// 8375, ICANN's .internal, RFC 2606 .test and common corporate ones).
+/// Kept in step with the panel's list.
 pub const INTERNAL_SUFFIXES: &[&str] = &[
     ".internal",
     ".local",
@@ -223,6 +224,7 @@ pub const INTERNAL_SUFFIXES: &[&str] = &[
     ".localdomain",
     ".cluster.local",
     ".svc",
+    ".test",
 ];
 
 /// Cloud metadata services by name: refused even as internal registries.
@@ -1075,6 +1077,7 @@ mod tests {
             ("registry.lan", Internal),
             ("nexus.acme.corp:8443", Internal),
             ("registry.home.arpa", Internal),
+            ("registry.test:5000", Internal),
             ("registry.kube-system.svc:5000", Internal),
             ("registry.kube-system.svc.cluster.local:5000", Internal),
             ("10.0.0.5", Internal),
