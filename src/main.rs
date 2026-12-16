@@ -10,12 +10,12 @@ use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 use distroproof_agent::api::ApiClient;
+use distroproof_agent::config::BackendKind;
 use distroproof_agent::config::Config;
 use distroproof_agent::executor::{self, Job};
 use distroproof_agent::protocol::{AgentInfo, Plan};
-use distroproof_agent::sandbox::docker::DockerBackend;
-use distroproof_agent::sandbox::Backend;
-use distroproof_agent::{doctor, telemetry, version, worker};
+use distroproof_agent::sandbox;
+use distroproof_agent::{doctor, stage, telemetry, version, worker};
 
 #[derive(Parser)]
 #[command(name = "distroproof-agent", version = version::GIT_SHA, about = "Runs Distroproof package tests in isolated containers and reports the raw results")]
@@ -43,6 +43,17 @@ enum Command {
     Maintain,
     /// Print version and git commit.
     Version,
+    /// Check the config file and exit (no network).
+    CheckConfig,
+    /// Kubernetes test pods only (init container): unpack the tar stream
+    /// on stdin into /dp. Needs no config.
+    #[command(hide = true)]
+    Stage {
+        #[arg(long)]
+        dp: PathBuf,
+        #[arg(long)]
+        tmp: Option<PathBuf>,
+    },
     /// Run a plan (JSON file, as the panel would send it) against a local
     /// package file on one image, without the panel; prints the facts as
     /// JSON.
@@ -68,6 +79,18 @@ fn main() {
     if let Command::Version = command {
         println!("distroproof-agent {}", version::long());
         return;
+    }
+    if let Command::Stage { dp, tmp } = &command {
+        match stage::unpack(std::io::stdin().lock(), dp, tmp.as_deref()) {
+            Ok(n) => {
+                println!("staged {n} entries into {}", dp.display());
+                return;
+            }
+            Err(e) => {
+                eprintln!("distroproof-agent stage: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     let config = match Config::load(&cli.config) {
         Ok(c) => c,
@@ -103,16 +126,21 @@ fn main() {
                 Ok(())
             }
             Command::Janitor => {
-                let removed = DockerBackend::new(&config).janitor().await?;
+                let removed = sandbox::from_config(&config).await?.janitor().await?;
                 tracing::info!(removed, "janitor done");
                 Ok(())
             }
             Command::Maintain => {
-                DockerBackend::new(&config)
+                sandbox::from_config(&config)
+                    .await?
                     .maintain(&config.images())
                     .await?;
-                let free = worker::free_disk(&config.docker_root).unwrap_or(0) / 1_000_000_000;
-                tracing::info!(free_gb = free, "maintenance done");
+                if config.backend == BackendKind::Docker {
+                    let free = worker::free_disk(&config.docker_root).unwrap_or(0) / 1_000_000_000;
+                    tracing::info!(free_gb = free, "maintenance done");
+                } else {
+                    tracing::info!("maintenance done");
+                }
                 Ok(())
             }
             Command::Exec {
@@ -121,7 +149,16 @@ fn main() {
                 image,
                 timeout_minutes,
             } => exec_local(&config, &plan, &file, &image, timeout_minutes).await,
-            Command::Version => Ok(()),
+            Command::CheckConfig => {
+                println!(
+                    "config OK: backend {}, {} systems, concurrency {}",
+                    config.backend.name(),
+                    config.distros.len(),
+                    config.concurrency
+                );
+                Ok(())
+            }
+            Command::Version | Command::Stage { .. } => Ok(()),
         }
     });
     if let Err(e) = result {
@@ -136,8 +173,9 @@ async fn run(config: Config) -> Result<()> {
     let api = ApiClient::new(&config.api_url, token, config.api_timeouts())?;
     let grace = Duration::from_secs(config.shutdown_grace_seconds);
     let telemetry_stop = CancellationToken::new();
+    let backend = sandbox::from_config(&config).await?;
     let runner = Arc::new(worker::Runner {
-        backend: Arc::new(DockerBackend::new(&config)),
+        backend,
         metrics: telemetry::Metrics::new(),
         config,
         api,
@@ -219,7 +257,7 @@ async fn exec_local(
     let upload = dir.join("upload");
     std::fs::copy(file, &upload).with_context(|| format!("reading {}", file.display()))?;
 
-    let backend = DockerBackend::new(config);
+    let backend = sandbox::from_config(config).await?;
     backend.ready().await?;
     let job = Job {
         target_id: 900_000_000 + u64::from(std::process::id()),
@@ -233,11 +271,11 @@ async fn exec_local(
             version: version::long(),
             backend: None,
         },
-        limits: config.limits.clone(),
+        limits: config.effective_limits(),
         helper_timeout: Duration::from_secs(config.timeouts.helper),
         guard_seconds: config.timeouts.guard,
     };
-    let facts = executor::run(&backend, &job, Instant::now()).await;
+    let facts = executor::run(backend.as_ref(), &job, Instant::now()).await;
     let _ = std::fs::remove_dir_all(&dir);
     println!("{}", serde_json::to_string_pretty(&facts)?);
     Ok(())

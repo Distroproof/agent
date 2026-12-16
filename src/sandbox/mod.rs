@@ -1,6 +1,7 @@
-//! Sandbox backends: where a target's clean system comes from. Docker now;
-//! a Firecracker microVM backend later implements the same two traits, so
-//! the pipeline and worker do not change.
+//! Sandbox backends: where a target's clean system comes from. Docker (one
+//! container per target on this host) and Kubernetes (one pod per target in
+//! a namespace) implement the same two traits, so the pipeline and worker do
+//! not change.
 //!
 //! Contract for implementations:
 //! - `create` returns a running system whose /dp holds exactly the files of
@@ -10,15 +11,40 @@
 //!   stopping the whole system. Err is only for backend failures.
 //! - every system is labelled with its target id, so `cleanup_target` and
 //!   `janitor` can always find leftovers.
+//! - nothing beyond `/bin/sh` and `tail` is needed inside the image.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::config::{BackendKind, Config};
+
 pub mod capture;
 pub mod docker;
 pub mod fake;
+pub mod kubernetes;
+
+/// The backend the config selects.
+pub async fn from_config(config: &Config) -> Result<Arc<dyn Backend>, SandboxError> {
+    Ok(match config.backend {
+        BackendKind::Docker => Arc::new(docker::DockerBackend::new(config)),
+        BackendKind::Kubernetes => Arc::new(kubernetes::KubernetesBackend::new(config).await?),
+    })
+}
+
+/// Process list from inside the system: `ps` when the image has it, else
+/// /proc (shell builtins only).
+pub const PROCESS_LIST: &str = r#"ps -eo pid,pcpu,etime,args 2>/dev/null && exit 0
+echo "PID COMMAND"
+for d in /proc/[0-9]*; do
+  [ -r "$d/comm" ] || continue
+  read -r c < "$d/comm" || continue
+  echo "${d#/proc/} $c"
+done
+true
+"#;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
@@ -38,6 +64,9 @@ pub enum SandboxError {
 pub struct SandboxSpec {
     pub target_id: u64,
     pub image: String,
+    /// The test's whole time limit: a backstop for backends that can stop
+    /// a system on their own (Kubernetes activeDeadlineSeconds).
+    pub max_duration: Duration,
 }
 
 /// The exact image a test used.
@@ -149,6 +178,12 @@ pub trait Backend: Send + Sync {
 #[async_trait]
 pub trait Sandbox: Send + Sync {
     fn id(&self) -> &str;
+
+    /// The exact image the system runs, when the backend learns it only
+    /// once the system started (Kubernetes pulls images itself).
+    fn image(&self) -> Option<ImageInfo> {
+        None
+    }
 
     /// Run a command; see the module docs.
     async fn exec(&self, req: ExecRequest) -> Result<ExecOutput, SandboxError>;

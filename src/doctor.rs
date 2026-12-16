@@ -1,15 +1,18 @@
 //! `distroproof-agent doctor`: checks everything the service needs and
 //! prints one line per check. Exit code 1 when any check fails. The egress
 //! probes start a real container on the test network, so this is also the
-//! automated check of the firewall.
+//! automated check of the firewall. On the kubernetes backend the host
+//! checks (Docker, firewall, kernel log, disk, memory) do not apply; it
+//! checks API access and RBAC instead and runs a real test pod.
 
 use std::net::UdpSocket;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::api::{ApiClient, ApiError};
-use crate::config::Config;
+use crate::config::{BackendKind, Config};
 use crate::sandbox::docker::{cli, docker, DockerBackend};
-use crate::sandbox::Backend;
+use crate::sandbox::kubernetes::KubernetesBackend;
+use crate::sandbox::{Backend, ExecRequest, SandboxSpec};
 use crate::worker::{available_memory, free_disk};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,16 +57,21 @@ fn host_ip() -> Option<String> {
 
 pub async fn run(config: &Config) -> Vec<Check> {
     let mut checks = Vec::new();
-    let t = Duration::from_secs(config.timeouts.docker_cli);
+    panel(config, &mut checks).await;
+    match config.backend {
+        BackendKind::Docker => docker_checks(config, checks).await,
+        BackendKind::Kubernetes => {
+            kubernetes_checks(config, &mut checks).await;
+            checks
+        }
+    }
+}
 
-    // Token and API.
+/// Token and panel API.
+async fn panel(config: &Config, checks: &mut Vec<Check>) {
     match config.token() {
         Ok(token) => {
-            checks.push(check(
-                "token file",
-                Status::Ok,
-                format!("{} (mode 600)", config.token_file.display()),
-            ));
+            checks.push(check("token", Status::Ok, config.token_source()));
             match ApiClient::new(&config.api_url, token, config.api_timeouts()) {
                 Ok(api) => match api.ping().await {
                     Ok(p) if p.ok => checks.push(check(
@@ -98,11 +106,14 @@ pub async fn run(config: &Config) -> Vec<Check> {
             }
         }
         Err(e) => {
-            checks.push(check("token file", Status::Fail, e.to_string()));
+            checks.push(check("token", Status::Fail, e.to_string()));
             checks.push(check("panel API", Status::Skip, "no usable token"));
         }
     }
+}
 
+async fn docker_checks(config: &Config, mut checks: Vec<Check>) -> Vec<Check> {
+    let t = Duration::from_secs(config.timeouts.docker_cli);
     // Docker.
     let backend = DockerBackend::new(config);
     match backend.ready().await {
@@ -213,6 +224,225 @@ pub async fn run(config: &Config) -> Vec<Check> {
     finish(checks, config)
 }
 
+/// Kubernetes: API access and RBAC, then a real test pod: start, /dp,
+/// exec, file read, egress probes, removal.
+async fn kubernetes_checks(config: &Config, checks: &mut Vec<Check>) {
+    let backend = match KubernetesBackend::new(config).await {
+        Ok(b) => b,
+        Err(e) => {
+            checks.push(check(
+                "kubernetes API",
+                Status::Fail,
+                format!("{e} (in a cluster: the pod's service account; outside: KUBECONFIG)"),
+            ));
+            return;
+        }
+    };
+    match backend.ready().await {
+        Ok(()) => checks.push(check(
+            "kubernetes API",
+            Status::Ok,
+            format!(
+                "reachable; RBAC allows pods, pods/exec and pods/attach in namespace {}",
+                backend.namespace()
+            ),
+        )),
+        Err(e) => {
+            checks.push(check("kubernetes API", Status::Fail, e.to_string()));
+            return;
+        }
+    }
+    checks.push(match backend.runtime_class() {
+        Some(rc) => check(
+            "runtime class",
+            Status::Ok,
+            format!("test pods use RuntimeClass {rc} (checked by the test pod below)"),
+        ),
+        None => check(
+            "runtime class",
+            Status::Warn,
+            "cluster default (usually runc): test code talks to the node's kernel; tests.runtimeClassName=gvisor is recommended",
+        ),
+    });
+    for name in ["docker", "firewall rules", "kernel log", "disk", "memory"] {
+        checks.push(check(
+            name,
+            Status::Skip,
+            "not used by the kubernetes backend",
+        ));
+    }
+    checks.push(test_pod(config, &backend).await);
+    checks.push(k8s_egress(config, &backend).await);
+}
+
+/// An image the probes can use: bash and timeout (Debian/Ubuntu), a
+/// current release when configured.
+fn probe_image(config: &Config) -> String {
+    let images = config.images();
+    ["debian:12", "debian:13", "ubuntu:24.04"]
+        .iter()
+        .find(|p| images.iter().any(|i| i == *p))
+        .map(|p| p.to_string())
+        .or_else(|| {
+            images
+                .into_iter()
+                .find(|i| i.starts_with("debian") || i.starts_with("ubuntu"))
+        })
+        .unwrap_or_else(|| "debian:12".into())
+}
+
+async fn test_pod(config: &Config, backend: &KubernetesBackend) -> Check {
+    let image = probe_image(config);
+    let dir = std::env::temp_dir().join(format!("distroproof-doctor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(dir.join("doctor.txt"), b"distroproof doctor\n"))
+    {
+        return check("test pod", Status::Fail, format!("temp dir: {e}"));
+    }
+    let started = Instant::now();
+    let spec = SandboxSpec {
+        target_id: 0,
+        image: image.clone(),
+        max_duration: Duration::from_secs(600),
+    };
+    let result = async {
+        let sandbox = backend
+            .create(&spec, &dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        let outcome = async {
+            let t = Duration::from_secs(60);
+            let out = sandbox
+                .exec(ExecRequest::script(
+                    "id -u; read -r l < /dp/doctor.txt; echo \"$l\"",
+                    &[],
+                    t,
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            if !out.ok()
+                || !out.output.contains("distroproof doctor")
+                || !out.output.starts_with('0')
+            {
+                return Err(format!(
+                    "exec as root with /dp failed: {}",
+                    out.output.trim()
+                ));
+            }
+            match sandbox.read_file("/etc/passwd", 64 * 1024).await {
+                Ok(Some(data)) if !data.is_empty() => {}
+                other => return Err(format!("reading a file failed: {other:?}")),
+            }
+            Ok(sandbox.image().map(|i| i.describe()).unwrap_or_default())
+        }
+        .await;
+        sandbox.destroy().await;
+        outcome
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    match result {
+        Ok(digest) => check(
+            "test pod",
+            Status::Ok,
+            format!(
+                "{image} started, /dp staged, exec and file read work, removed ({}s; {digest})",
+                started.elapsed().as_secs()
+            ),
+        ),
+        Err(e) => check("test pod", Status::Fail, format!("{image}: {e}")),
+    }
+}
+
+/// Egress from a real test pod. Enforcement depends on the cluster's CNI
+/// (NetworkPolicy), so a gap is a loud warning, not a failure.
+async fn k8s_egress(config: &Config, backend: &KubernetesBackend) -> Check {
+    let mut probes: Vec<(String, String, bool, String)> = [
+        ("169.254.169.254", "80", false, "cloud metadata"),
+        ("10.0.0.1", "80", false, "10/8"),
+        ("172.16.0.1", "80", false, "172.16/12"),
+        ("192.168.0.1", "80", false, "192.168/16"),
+        ("smtp.gmail.com", "587", false, "SMTP submission"),
+        ("github.com", "443", true, "public HTTPS"),
+    ]
+    .iter()
+    .map(|(h, p, r, w)| (h.to_string(), p.to_string(), *r, w.to_string()))
+    .collect();
+    // The cluster's API server, as the agent sees it.
+    if let (Ok(host), Ok(port)) = (
+        std::env::var("KUBERNETES_SERVICE_HOST"),
+        std::env::var("KUBERNETES_SERVICE_PORT"),
+    ) {
+        probes.push((host, port, false, "Kubernetes API".into()));
+    }
+    let dir = std::env::temp_dir().join(format!("distroproof-egress-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return check("egress filter", Status::Warn, e.to_string());
+    }
+    let spec = SandboxSpec {
+        target_id: 0,
+        image: probe_image(config),
+        max_duration: Duration::from_secs(600),
+    };
+    let out = async {
+        let sandbox = backend
+            .create(&spec, &dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut args: Vec<&str> = Vec::new();
+        for (host, port, _, _) in &probes {
+            args.push(host);
+            args.push(port);
+        }
+        let mut req = ExecRequest::script("", &args, Duration::from_secs(180));
+        req.argv = ["bash", "-c", PROBE, "probe"]
+            .iter()
+            .map(|s| s.to_string())
+            .chain(args.iter().map(|s| s.to_string()))
+            .collect();
+        let out = sandbox.exec(req).await.map_err(|e| e.to_string());
+        sandbox.destroy().await;
+        out.map(|o| o.output)
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            return check(
+                "egress filter",
+                Status::Warn,
+                format!("probe pod failed: {e}"),
+            )
+        }
+    };
+    let mut wrong = Vec::new();
+    for (host, port, reachable, what) in &probes {
+        let open = out.lines().any(|l| l == format!("open {host} {port}"));
+        if open != *reachable {
+            wrong.push(format!(
+                "{what} ({host}:{port}) is {}",
+                if open { "REACHABLE" } else { "unreachable" }
+            ));
+        }
+    }
+    if wrong.is_empty() {
+        check(
+            "egress filter",
+            Status::Ok,
+            format!("{} probes from a test pod: metadata, private ranges, cluster API and SMTP blocked; public HTTPS open", probes.len()),
+        )
+    } else {
+        check(
+            "egress filter",
+            Status::Warn,
+            format!("{} (is networkPolicy.enabled set and does the cluster's CNI enforce NetworkPolicy?)", wrong.join("; ")),
+        )
+    }
+}
+
 /// The container runtime: gVisor (runsc) keeps test code off the host
 /// kernel. runsc must run with --overlay2=none: with its default in-memory
 /// root overlay, `docker cp` (file inspection) and the disk guard cannot see
@@ -300,12 +530,7 @@ async fn kernel_log(t: Duration) -> Check {
 }
 
 async fn egress(config: &Config, t: Duration) -> Check {
-    let image = config
-        .distros
-        .values()
-        .find(|i| i.starts_with("debian") || i.starts_with("ubuntu"))
-        .cloned()
-        .unwrap_or_else(|| "debian:12".into());
+    let image = probe_image(config);
     let gateway = docker(
         &[
             "network",

@@ -133,7 +133,7 @@ pub fn safe_file_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
-fn env_name(k: &str) -> bool {
+pub fn env_name(k: &str) -> bool {
     let mut b = k.bytes();
     b.next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
@@ -161,11 +161,14 @@ async fn attempt(
     let spec = SandboxSpec {
         target_id: job.target_id,
         image: job.image.clone(),
+        max_duration: Duration::from_secs(job.timeout_minutes.max(1) * 60),
     };
     let sandbox = backend
         .create(&spec, &job.dir)
         .await
         .map_err(|e| fail(FailureKind::Start, e))?;
+    let image = sandbox.image().unwrap_or(image);
+    facts.image = Some(image.describe());
     tracing::info!(container = sandbox.id(), image = %image.describe(), "test system started");
 
     let result = steps(sandbox.as_ref(), job, deadline, facts).await;

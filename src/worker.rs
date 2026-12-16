@@ -21,7 +21,7 @@ use distroproof_protocol::{AgentInfo, Facts, FailureKind};
 use crate::api::{
     ApiClient, ApiError, Backoff, Claim, ClaimStatus, DownloadError, ReportOutcome, UNKNOWN_STATUS,
 };
-use crate::config::Config;
+use crate::config::{BackendKind, Config};
 use crate::executor::{self, Job};
 use crate::journal::{Entry, Journal};
 use crate::sandbox::{Backend, SandboxError};
@@ -161,8 +161,13 @@ pub fn free_disk(path: &Path) -> std::io::Result<u64> {
     Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
-/// Why claiming is paused, if it is.
+/// Why claiming is paused, if it is. Only for the docker backend: on
+/// Kubernetes the agent's pod does not see the nodes that run the tests
+/// (the scheduler and the kubelet's eviction handle their resources).
 fn backpressure(config: &Config) -> Option<String> {
+    if config.backend != BackendKind::Docker {
+        return None;
+    }
     let root = if config.docker_root.exists() {
         config.docker_root.as_path()
     } else {
@@ -243,9 +248,12 @@ async fn dispatch(runner: Arc<Runner>, journal: Journal) {
             tracing::info!("resources available again, claiming");
         }
 
+        let docker = runner.config.backend == BackendKind::Docker;
         let status = ClaimStatus {
             capacity: Some(runner.config.concurrency),
-            disk_free_bytes: free_disk(&runner.config.docker_root).ok(),
+            disk_free_bytes: docker
+                .then(|| free_disk(&runner.config.docker_root).ok())
+                .flatten(),
             last_error: last_error.clone(),
         };
         match runner.api.claim(&distros, &status).await {
@@ -485,7 +493,7 @@ async fn test_claim(r: &Runner, claim: &Claim, dir: &Path, started: Instant) -> 
         upload: file,
         dir: input,
         agent: r.agent_info(),
-        limits: r.config.limits.clone(),
+        limits: r.config.effective_limits(),
         helper_timeout: Duration::from_secs(r.config.timeouts.helper),
         guard_seconds: r.config.timeouts.guard,
     };

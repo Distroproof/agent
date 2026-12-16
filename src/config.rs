@@ -1,6 +1,7 @@
 //! Agent configuration, read from /etc/distroproof-agent/config.toml.
 //! Every key except api_url, name and distros has a default; see
-//! deploy/config.example.toml for the reference.
+//! deploy/config.example.toml for the reference (and
+//! charts/distroproof-agent for the `backend = "kubernetes"` keys).
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -28,6 +29,8 @@ pub enum ConfigError {
     TokenOwner { path: PathBuf },
     #[error("token file {0} is empty")]
     TokenEmpty(PathBuf),
+    #[error("environment variable {0} (token_env) is empty or not set")]
+    TokenEnvEmpty(String),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -41,6 +44,13 @@ pub struct Config {
     pub name: String,
     #[serde(default = "default_token_file")]
     pub token_file: PathBuf,
+    /// Read the token from this environment variable instead of
+    /// token_file (Kubernetes: a Secret passed with secretKeyRef).
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Where test systems run: "docker" (default) or "kubernetes".
+    #[serde(default)]
+    pub backend: BackendKind,
     /// Most targets tested at the same time.
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
@@ -86,6 +96,9 @@ pub struct Config {
     pub polling: Polling,
     #[serde(default)]
     pub telemetry: Telemetry,
+    /// Settings of the kubernetes backend.
+    #[serde(default)]
+    pub kubernetes: Kubernetes,
     /// Systems this agent tests: panel system key -> image. A claim must
     /// name the same image, so the panel cannot make the agent run
     /// arbitrary images.
@@ -135,6 +148,87 @@ impl Limits {
             max_bytes: parse_size(&self.archive_size).unwrap_or(1 << 30),
             max_entries: self.archive_entries,
             ..crate::archive::Limits::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendKind {
+    /// One container per test on this host's Docker daemon.
+    #[default]
+    Docker,
+    /// One pod per test in a Kubernetes namespace.
+    Kubernetes,
+}
+
+impl BackendKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Kubernetes => "kubernetes",
+        }
+    }
+}
+
+/// The kubernetes backend: where and how test pods run.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Kubernetes {
+    /// Namespace of the test pods. Empty: the agent's own namespace
+    /// (in a cluster) or the kubeconfig's.
+    pub namespace: String,
+    /// Image of the init container that copies /dp into each test pod: the
+    /// agent's own image (it runs `distroproof-agent stage`).
+    pub stage_image: String,
+    /// RuntimeClass of the test pods (e.g. "gvisor"). Empty: the cluster
+    /// default.
+    pub runtime_class: String,
+    /// Kubernetes resource limits and requests of the test container
+    /// (cpu, memory, ephemeral-storage). Requests default to the limits.
+    pub limits: BTreeMap<String, String>,
+    pub requests: BTreeMap<String, String>,
+    pub node_selector: BTreeMap<String, String>,
+    /// Pod tolerations, as in a pod spec.
+    pub tolerations: Vec<serde_json::Value>,
+    /// Secrets for pulling test images (and the stage image).
+    pub image_pull_secrets: Vec<String>,
+    /// Pull policy of the test images: "Always" (default: tests get the
+    /// current image of a tag, like the daily refresh on docker hosts),
+    /// "IfNotPresent" or "Never" (air-gapped clusters with pre-pulled
+    /// images).
+    pub image_pull_policy: String,
+    /// Run test pods in their own user namespace (`hostUsers: false`):
+    /// root in the pod is an unprivileged uid on the node. Needs Kubernetes
+    /// 1.33+ (or the UserNamespacesSupport gate) and node support.
+    pub user_namespace: bool,
+    /// Extra labels and annotations on every test pod.
+    pub pod_labels: BTreeMap<String, String>,
+    pub pod_annotations: BTreeMap<String, String>,
+}
+
+impl Default for Kubernetes {
+    fn default() -> Self {
+        Self {
+            namespace: String::new(),
+            stage_image: String::new(),
+            runtime_class: String::new(),
+            limits: [
+                ("cpu", "2"),
+                ("memory", "2Gi"),
+                ("ephemeral-storage", "10Gi"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+            requests: BTreeMap::new(),
+            node_selector: BTreeMap::new(),
+            tolerations: Vec::new(),
+            image_pull_secrets: Vec::new(),
+            image_pull_policy: "Always".into(),
+            user_namespace: false,
+            pod_labels: BTreeMap::new(),
+            pod_annotations: BTreeMap::new(),
         }
     }
 }
@@ -312,6 +406,42 @@ impl Config {
         if !matches!(config.telemetry.log_format.as_str(), "json" | "text") {
             return invalid("telemetry.log_format must be json or text");
         }
+        if let Some(var) = &config.token_env {
+            if !crate::executor::env_name(var) {
+                return invalid("token_env must be an environment variable name");
+            }
+        }
+        if config.backend == BackendKind::Kubernetes {
+            let k = &config.kubernetes;
+            if k.stage_image.trim().is_empty() {
+                return invalid(
+                    "kubernetes.stage_image must name the agent's own image (for the init container)",
+                );
+            }
+            for (key, value) in k.limits.iter().chain(&k.requests) {
+                if !matches!(key.as_str(), "cpu" | "memory" | "ephemeral-storage")
+                    || value.trim().is_empty()
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "kubernetes.limits/requests: {key} = {value:?} (cpu, memory and ephemeral-storage only)"
+                    )));
+                }
+            }
+            if !matches!(
+                k.image_pull_policy.as_str(),
+                "Always" | "IfNotPresent" | "Never"
+            ) {
+                return invalid(
+                    "kubernetes.image_pull_policy must be Always, IfNotPresent or Never",
+                );
+            }
+            if !k.limits.contains_key("memory") {
+                return invalid("kubernetes.limits.memory is required");
+            }
+            if let Err(e) = crate::sandbox::kubernetes::tolerations(&k.tolerations) {
+                return Err(ConfigError::Invalid(format!("kubernetes.tolerations: {e}")));
+            }
+        }
         let p = &config.polling;
         if p.idle_min_ms == 0 || p.idle_min_ms > p.idle_max_ms || p.error_min_ms > p.error_max_ms {
             return invalid("polling: min values must be > 0 and <= max values");
@@ -319,8 +449,25 @@ impl Config {
         Ok(config)
     }
 
-    /// Read the token, refusing a file that others can read.
+    /// Where the token comes from, for messages.
+    pub fn token_source(&self) -> String {
+        match &self.token_env {
+            Some(var) => format!("environment variable {var}"),
+            None => format!("{} (mode 600)", self.token_file.display()),
+        }
+    }
+
+    /// Read the token (from token_env when set), refusing a file that
+    /// others can read.
     pub fn token(&self) -> Result<Secret, ConfigError> {
+        if let Some(var) = &self.token_env {
+            let token = std::env::var(var).unwrap_or_default();
+            let token = token.trim();
+            if token.is_empty() {
+                return Err(ConfigError::TokenEnvEmpty(var.clone()));
+            }
+            return Ok(Secret::new(token));
+        }
         let path = &self.token_file;
         let read_err = |source| ConfigError::Read {
             path: path.clone(),
@@ -369,15 +516,35 @@ impl Config {
         }
     }
 
+    /// The limits as reported in the facts: on kubernetes the pod's cpu,
+    /// memory and ephemeral-storage limits replace the Docker ones.
+    pub fn effective_limits(&self) -> Limits {
+        let mut limits = self.limits.clone();
+        if self.backend == BackendKind::Kubernetes {
+            let k = &self.kubernetes.limits;
+            limits.cpus = k.get("cpu").cloned().unwrap_or_else(|| "unlimited".into());
+            limits.memory = k.get("memory").cloned().unwrap_or_default();
+            limits.disk = k
+                .get("ephemeral-storage")
+                .cloned()
+                .unwrap_or_else(|| "unlimited".into());
+        }
+        limits
+    }
+
     /// Memory one test may use, in bytes.
     pub fn test_memory_bytes(&self) -> u64 {
         parse_size(&self.limits.memory).unwrap_or(1536 << 20)
     }
 }
 
-/// "1536m", "2g", "512k", "1048576" -> bytes.
+/// "1536m", "2g", "512k", "1048576" -> bytes (binary units; Kubernetes'
+/// "1Gi", "512Mi" mean the same).
 pub fn parse_size(s: &str) -> Option<u64> {
-    let s = s.trim().to_ascii_lowercase();
+    let mut s = s.trim().to_ascii_lowercase();
+    if s.len() > 2 && s.ends_with('i') && matches!(s.as_bytes()[s.len() - 2], b'k' | b'm' | b'g') {
+        s.pop();
+    }
     let (num, mult) = match s.chars().last()? {
         'k' => (&s[..s.len() - 1], 1u64 << 10),
         'm' => (&s[..s.len() - 1], 1 << 20),
@@ -455,10 +622,61 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_kubernetes_backend() {
+        let base = "api_url='https://x'\nname='r'\n";
+        let c = Config::parse(&format!("{base}[distros]\na='b'\n")).unwrap();
+        assert_eq!(c.backend, BackendKind::Docker);
+        assert_eq!(c.effective_limits().memory, "1536m");
+        // The stage image is required.
+        assert!(Config::parse(&format!("{base}backend='kubernetes'\n[distros]\na='b'\n")).is_err());
+        let k8s = format!(
+            "{base}backend='kubernetes'\ntoken_env='DP_TOKEN'\n[kubernetes]\nstage_image='ghcr.io/distroproof/agent:0.2.0'\nruntime_class='gvisor'\n[[kubernetes.tolerations]]\nkey='k'\noperator='Exists'\ntolerationSeconds=60.0\n[distros]\na='b'\n"
+        );
+        let c = Config::parse(&k8s).unwrap();
+        assert_eq!(c.backend, BackendKind::Kubernetes);
+        assert_eq!(c.kubernetes.runtime_class, "gvisor");
+        assert_eq!(c.kubernetes.image_pull_policy, "Always");
+        assert_eq!(c.kubernetes.limits["memory"], "2Gi");
+        let limits = c.effective_limits();
+        assert_eq!(
+            (
+                limits.cpus.as_str(),
+                limits.memory.as_str(),
+                limits.disk.as_str()
+            ),
+            ("2", "2Gi", "10Gi")
+        );
+        assert!(c.token_source().contains("DP_TOKEN"));
+        for bad in [
+            "[kubernetes.limits]\ngpu='1'\n",
+            "image_pull_policy='Sometimes'\n",
+        ] {
+            let text = k8s.replace(
+                "runtime_class='gvisor'\n",
+                &format!("runtime_class='gvisor'\n{bad}"),
+            );
+            assert!(Config::parse(&text).is_err(), "{bad} accepted");
+        }
+        assert!(Config::parse(&k8s.replace("DP_TOKEN", "DP TOKEN")).is_err());
+    }
+
+    #[test]
+    fn reads_the_token_from_the_environment() {
+        let mut c = Config::parse("api_url='https://x'\nname='r'\n[distros]\na='b'\n").unwrap();
+        c.token_env = Some("DISTROPROOF_TEST_TOKEN_UNSET_42".into());
+        assert!(matches!(c.token(), Err(ConfigError::TokenEnvEmpty(_))));
+        c.token_env = Some("PATH".into());
+        assert!(c.token().is_ok());
+    }
+
+    #[test]
     fn parses_sizes() {
         assert_eq!(parse_size("1536m"), Some(1536 << 20));
         assert_eq!(parse_size("2G"), Some(2 << 30));
         assert_eq!(parse_size("100"), Some(100));
+        assert_eq!(parse_size("1Gi"), Some(1 << 30));
+        assert_eq!(parse_size("512Mi"), Some(512 << 20));
+        assert_eq!(parse_size("i"), None);
         assert_eq!(parse_size("lots"), None);
     }
 

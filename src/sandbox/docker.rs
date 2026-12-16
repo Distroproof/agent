@@ -22,7 +22,9 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::capture::read_capped;
-use super::{Backend, ExecOutput, ExecRequest, ImageInfo, Sandbox, SandboxError, SandboxSpec};
+use super::{
+    Backend, ExecOutput, ExecRequest, ImageInfo, Sandbox, SandboxError, SandboxSpec, PROCESS_LIST,
+};
 use crate::config::{Config, Limits, Timeouts};
 
 /// Label on every container (and the network) this runner creates.
@@ -760,18 +762,6 @@ pub fn nameservers_in(resolv_conf: &str) -> Vec<String> {
 const WRITE_RESOLV_CONF: &str = r#"{ for ns in "$@"; do echo "nameserver $ns"; done; } > /etc/resolv.conf
 "#;
 
-/// Process list from inside the system: `ps` when the image has it, else
-/// /proc (shell builtins only).
-const PROCESS_LIST: &str = r#"ps -eo pid,pcpu,etime,args 2>/dev/null && exit 0
-echo "PID COMMAND"
-for d in /proc/[0-9]*; do
-  [ -r "$d/comm" ] || continue
-  read -r c < "$d/comm" || continue
-  echo "${d#/proc/} $c"
-done
-true
-"#;
-
 /// Whether `docker info --format '{{json .Runtimes}}'` lists `name`.
 pub fn runtime_registered(runtimes_json: &str, name: &str) -> bool {
     serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(runtimes_json.trim())
@@ -874,6 +864,7 @@ mod tests {
         let spec = SandboxSpec {
             target_id: 42,
             image: "ubuntu:24.04".into(),
+            max_duration: Duration::from_secs(1800),
         };
         let args = create_args(
             "dp-t42-abc",
@@ -928,6 +919,7 @@ mod tests {
         let spec = SandboxSpec {
             target_id: 42,
             image: "ubuntu:24.04".into(),
+            max_duration: Duration::from_secs(1800),
         };
         let args = create_args(
             "dp-t42-abc",

@@ -12,6 +12,7 @@ pub mod executor;
 pub mod guard;
 pub mod journal;
 pub mod sandbox;
+pub mod stage;
 pub mod telemetry;
 pub mod timefmt;
 pub mod version;
