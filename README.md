@@ -2,8 +2,9 @@
 
 The agent runs [Distroproof](https://distroproof.com) package tests. It
 claims a test from the Distroproof panel, starts a fresh, locked-down
-container of the requested Linux system, runs the steps the panel sends,
-and reports what happened: exit codes, output, timings, and facts about the
+container of the requested Linux system (on a Docker host, or as a pod on
+your Kubernetes cluster), runs the steps the panel sends, and reports what
+happened: exit codes, output, timings, and facts about the
 programs involved (ELF headers, `#!` lines). The panel turns those facts
 into the report users read.
 
@@ -208,6 +209,7 @@ Configuration reference with defaults: `deploy/config.example.toml`.
 
 ```sh
 distroproof-agent doctor              # token, panel API, Docker, isolation, runtime, images, firewall, kernel log, egress, disk, memory
+distroproof-agent check-config        # parse the config, no network
 journalctl -u distroproof-agent -f -o cat      # JSON lines
 curl -s 127.0.0.1:9187/healthz; curl -s 127.0.0.1:9187/metrics
 distroproof-agent maintain            # pull configured images, prune (daily timer does this)
@@ -218,11 +220,191 @@ distroproof-agent exec --plan plan.json --file pkg.deb --image ubuntu:24.04   # 
 On stop the agent claims nothing new, lets running tests finish for
 `shutdown_grace_seconds`, then stops them and reports them.
 
-## Self-hosted agents
+## Run on your Kubernetes cluster
 
-Today the agent runs on Distroproof's own machines. Self-hosted agents
-(your hardware or Kubernetes cluster, tests that never leave your network)
-are coming: the agent API already models team-scoped agent tokens.
+The agent can run Distroproof tests on your own cluster: one `helm install`
+starts the agent, and every tested system runs as its own pod in your
+cluster.
+
+### Requirements
+
+- Kubernetes 1.27 or newer (any distribution or managed service) and Helm 3.
+- Outbound HTTPS from the cluster to `app.distroproof.com` and to the
+  registries of the test images (Docker Hub, quay.io, ghcr.io,
+  registry.access.redhat.com, registry.suse.com, cgr.dev, depending on the
+  systems you keep), and to `ghcr.io` for the agent image. No inbound ports.
+- A paid Distroproof plan for the team that owns the runner, and a runner
+  token from Settings > Runners.
+- Nodes for linux/amd64 or linux/arm64 (the agent image has both; most
+  test images do too).
+- The test namespace must allow the Pod Security "baseline" level (test
+  systems run as root, without privileged mode; "restricted" refuses them).
+
+### Install
+
+```sh
+helm install distroproof-agent oci://ghcr.io/distroproof/charts/distroproof-agent \
+  --namespace distroproof --create-namespace \
+  --set agent.name=my-cluster \
+  --set agent.token=<TOKEN>
+```
+
+Then check that the runner turns "online" in Distroproof Settings >
+Runners, and run the built-in checks (API access, RBAC, a real test pod,
+the egress filter):
+
+```sh
+kubectl -n distroproof logs deploy/distroproof-agent -f
+kubectl -n distroproof exec deploy/distroproof-agent -- \
+  distroproof-agent --config /etc/distroproof-agent/config.toml doctor
+```
+
+To keep the token out of Helm's release data, put it in a Secret (key
+`token`) and pass its name:
+
+```sh
+kubectl create namespace distroproof
+kubectl -n distroproof create secret generic distroproof-agent --from-literal=token=<TOKEN>
+helm install distroproof-agent oci://ghcr.io/distroproof/charts/distroproof-agent \
+  --namespace distroproof --set agent.name=my-cluster --set agent.existingSecret=distroproof-agent
+```
+
+Upgrade (running tests may finish for `shutdownGraceSeconds`, then the
+new agent starts) and uninstall:
+
+```sh
+helm upgrade distroproof-agent oci://ghcr.io/distroproof/charts/distroproof-agent -n distroproof --reuse-values
+helm uninstall distroproof-agent -n distroproof
+```
+
+Every value is described in
+[charts/distroproof-agent/README.md](charts/distroproof-agent/README.md).
+
+### How it works on Kubernetes
+
+The agent runs as a Deployment (one replica, `Recreate`) with its own
+ServiceAccount. A namespaced Role in the test namespace lets it create, get,
+list and delete pods and use `pods/exec` and `pods/attach`; nothing else,
+no cluster-wide rights. At start it checks the API and these rights
+(SelfSubjectAccessReview) and removes leftover test pods of its own.
+
+For each test it creates a pod labelled with the target id and the
+agent's name (`distroproof.com/target`, `distroproof.com/agent`):
+
+- an init container `stage` (the agent's own image) receives the package
+  directory as a tar stream over `pods/attach`, unpacks it into an
+  emptyDir mounted at `/dp` and exits. The distro image needs no tools for
+  this, and `/dp` is complete before the test system starts.
+- the container `test` (the distro image) runs `tail -f /dev/null` as
+  root. Each step runs through `pods/exec` with output bounded (head and
+  tail kept) and the exit code taken from the exec status. A step that
+  runs past its time limit deletes the pod. Files for the facts are read
+  with `tail -c +1` inside the system, so the agent never needs access to
+  other processes' filesystems. `/tmp` is a memory-backed emptyDir like
+  Docker's tmpfs; `shareProcessNamespace` makes the pause container PID 1,
+  which reaps orphaned processes like `docker run --init`.
+
+The kubelet pulls the test images (`tests.imagePullPolicy`, default
+`Always`, so a tag gives its current image); the facts record the image
+digest the pod ran. The agent never runs images outside its `distros`
+list.
+
+### Security model on Kubernetes
+
+What is in place by default:
+
+- Test pods: not privileged; no host network, PID, IPC or host paths; no
+  service account token (`automountServiceAccountToken: false`), no
+  service environment variables; seccomp `RuntimeDefault`; no privilege
+  escalation; capabilities: Docker's default set minus `NET_RAW`, `MKNOD`
+  and `AUDIT_WRITE` (package managers need the rest); cpu, memory and
+  ephemeral-storage limits (`tests.resources`, enforced by the kubelet);
+  `activeDeadlineSeconds` as a backstop. The pod meets Pod Security
+  "baseline".
+- A NetworkPolicy (`networkPolicy.enabled`, default on): no ingress to
+  test pods; egress only to the cluster DNS and to public IPv4 addresses,
+  not to private, CGNAT, loopback, link-local (cloud metadata
+  `169.254.169.254`) or reserved ranges (`networkPolicy.blockedCidrs`), and
+  not to SMTP or known mining-pool ports (`networkPolicy.blockedPorts`).
+  **A NetworkPolicy does nothing unless your CNI enforces it** (Calico,
+  Cilium, most managed CNIs with policy enabled); the doctor probes it from
+  a real test pod. If your pods use public IP ranges, add them to
+  `blockedCidrs`.
+- The agent pod: non-root (65532), read-only root filesystem, no
+  capabilities, seccomp `RuntimeDefault`; distroless image with a static
+  binary, no shell. The token comes from a Secret through an environment
+  variable and is never logged.
+
+What you should add for untrusted packages:
+
+- **gVisor** (`tests.runtimeClassName`): without a sandboxed runtime, test
+  code talks to the node's kernel, and a kernel bug is a way out of the
+  container. Install gVisor on the nodes (https://gvisor.dev/docs/user_guide/containerd/quick_start/),
+  create a RuntimeClass (handler `runsc`) and set
+  `--set tests.runtimeClassName=gvisor`. GKE Sandbox provides the
+  RuntimeClass `gvisor` ready-made.
+- **A dedicated node pool** for test pods (`tests.nodeSelector`,
+  `tests.tolerations`), so they never share a node with production.
+- **User namespaces** (`tests.userNamespace=true`, Kubernetes 1.33+ with
+  node support): root in a test is an unprivileged uid on the node.
+
+Limits that differ from the Docker host: Kubernetes has no per-pod pids or
+open-file limit in the pod spec (set the kubelet's `podPidsLimit`), the
+disk guard is the kubelet's ephemeral-storage eviction instead of the
+agent's own check, the mining-port guard sees only connections in the test
+system's `/proc/net/tcp` (there is no firewall log), and the background CPU
+check reads the test container's cgroup when it is visible.
+
+### What data leaves the cluster
+
+The same as for any Distroproof test: the agent downloads the package
+from Distroproof (it was uploaded there), and sends back the facts of each
+test: exit codes, the steps' output (head and tail), timings, the image
+digest, and ELF/`#!` facts of files the plan asks about. Distroproof keeps
+those for the report. Nothing else is sent: no cluster credentials, no
+other workloads' data. Distroproof never connects into the cluster; the
+agent opens every connection. Tests themselves reach the internet (package
+mirrors, install scripts) like on any machine.
+
+### Private registries, mirrors and air-gapped clusters
+
+- Test images from a private registry or a pull-through mirror: set
+  `distros` to the mirrored image names (the system keys must stay the
+  panel's) and `tests.imagePullSecrets` to the pull secret names. The
+  agent image itself: `image.repository` and `imagePullSecrets`.
+- Air-gapped clusters: the agent still needs outbound HTTPS to
+  `app.distroproof.com` (that is how it gets work and reports results).
+  Images can come from an internal registry; with pre-pulled images set
+  `tests.imagePullPolicy=IfNotPresent` (or `Never`). Most package tests
+  download from distro mirrors; without internet access those steps fail.
+- A package mirror inside your network: allow it with
+  `networkPolicy.extraEgress`.
+
+### Troubleshooting
+
+```sh
+kubectl -n distroproof logs deploy/distroproof-agent            # JSON lines; "claim failed" says why
+kubectl -n distroproof exec deploy/distroproof-agent -- distroproof-agent --config /etc/distroproof-agent/config.toml doctor
+kubectl -n distroproof get pods -l distroproof.com/role=test     # running test pods
+kubectl -n distroproof describe pod <dp-t...>                   # scheduling / image pull problems
+kubectl -n distroproof get events --sort-by=.lastTimestamp
+kubectl auth can-i create pods/exec -n distroproof --as=system:serviceaccount:distroproof:distroproof-agent
+```
+
+- `the panel refused the runner token (401)`: the token is wrong or was
+  replaced in Settings > Runners.
+- `kubernetes RBAC: ... may not ...`: `rbac.create=false` without an
+  equivalent Role, or `tests.namespace` points to another namespace than
+  the Role.
+- Test pods `Pending` with `Insufficient cpu/memory`: lower
+  `tests.resources` or `agent.concurrency`, or add nodes; the test fails
+  after 3 x `container_start` (6 minutes) unscheduled.
+- `ErrImagePull`: the node cannot pull the test image (registry access,
+  rate limits, `tests.imagePullSecrets`).
+- Pods refused with `violates PodSecurity "restricted"`: label the test
+  namespace `pod-security.kubernetes.io/enforce=baseline`.
+- Egress filter warnings in the doctor: the CNI does not enforce
+  NetworkPolicy, or `networkPolicy.enabled=false`.
 
 ## Development
 
@@ -236,6 +418,21 @@ cargo test --workspace
 and a scripted fake backend: claim, download, steps, facts, idle polling,
 409, 422, 426, retries, checksum mismatch, graceful and forced shutdown,
 crash recovery, panic isolation, wrong image.
+
+`tests/kubernetes_backend.rs` runs the kubernetes backend against a real
+cluster (kind is enough; ignored by default, see the file for the
+commands): debian, alpine and fedora pods, /dp, exec, env and workdir,
+exit codes, bounded output, file reads, timeouts, janitor, image pull
+failures.
+
+```sh
+helm lint charts/distroproof-agent --set agent.name=x --set agent.token=x
+docker build -t ghcr.io/distroproof/agent:dev .
+```
+
+Releases: pushing a tag `vX.Y.Z` (equal to the crate's and the chart's
+version) publishes the multi-arch image `ghcr.io/distroproof/agent:X.Y.Z`
+(and `:latest`) and the chart `oci://ghcr.io/distroproof/charts/distroproof-agent`.
 
 ## License
 

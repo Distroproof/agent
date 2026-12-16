@@ -4,6 +4,13 @@ api_url = "https://app.distroproof.com/api/runner/v2"
 # by its token.
 name = "agent-1"
 token_file = "/etc/distroproof-agent/token"
+# Or read the token from an environment variable (the Helm chart does).
+# token_env = "DISTROPROOF_AGENT_TOKEN"
+
+# Where test systems run: "docker" (this host, the default) or
+# "kubernetes" (one pod per test; see [kubernetes] below and
+# charts/distroproof-agent, which writes this file for you).
+backend = "docker"
 
 # Targets tested at the same time. Each test system gets limits.memory and
 # limits.cpus, so keep concurrency x limits within the machine.
@@ -79,6 +86,26 @@ log_format = "json"
 # GET /healthz and /metrics (Prometheus text). Loopback only.
 listen = "127.0.0.1:9187"
 summary_seconds = 900
+
+# backend = "kubernetes" only. The Helm chart fills this in from its values.
+# [kubernetes]
+# namespace = ""                     # empty: the agent's own namespace
+# stage_image = "ghcr.io/distroproof/agent:0.2.0"   # required: the agent's image
+# runtime_class = "gvisor"           # empty: the cluster default
+# image_pull_policy = "Always"       # or IfNotPresent / Never (air-gapped)
+# image_pull_secrets = []
+# user_namespace = false             # hostUsers: false (Kubernetes 1.33+)
+# node_selector = { pool = "tests" }
+# [kubernetes.limits]                # cpu, memory, ephemeral-storage
+# cpu = "2"
+# memory = "2Gi"
+# ephemeral-storage = "10Gi"
+# [kubernetes.requests]              # default: the limits
+# [[kubernetes.tolerations]]
+# key = "dedicated"
+# operator = "Equal"
+# value = "tests"
+# effect = "NoSchedule"
 
 # System key (as the panel names it) -> container image. A claim must name
 # exactly this image, so the panel cannot make the agent run other images.
