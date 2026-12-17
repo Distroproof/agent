@@ -1,0 +1,84 @@
+#!/bin/bash
+# distroproof-agent-publish: publish agent release binaries on
+# https://distroproof.com/dl/agent/.
+# Installed on the web server as /usr/local/bin/distroproof-agent-publish
+# (root:root 0755). Run with sudo:
+#   distroproof-agent-publish VERSION STAGING_DIR [--no-latest]   publish a version
+#   distroproof-agent-publish --set-latest VERSION                 point latest.txt at a published version
+#
+# STAGING_DIR holds distroproof-agent-<target>.tar.gz and SHA256SUMS (the
+# GitHub release's files). Every file listed in SHA256SUMS must be present
+# and match; nothing else is copied. A published version is never
+# overwritten (versions are cached as immutable). The version directory
+# appears with a single rename, and latest.txt is replaced by rename, so
+# clients never see a half-published release.
+set -euo pipefail
+umask 022
+
+ROOT=/var/www/distroproof.com/dl/agent
+OWNER=distroproof:www-data
+
+die() { echo "distroproof-agent-publish: $*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || die "run with sudo"
+
+valid_version() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; }
+
+set_latest() {
+    local v="$1"
+    [ -f "$ROOT/$v/SHA256SUMS" ] || die "version $v is not published"
+    printf '%s\n' "$v" > "$ROOT/.latest.txt.tmp"
+    chown "$OWNER" "$ROOT/.latest.txt.tmp"
+    chmod 0644 "$ROOT/.latest.txt.tmp"
+    mv -f "$ROOT/.latest.txt.tmp" "$ROOT/latest.txt"
+    echo "latest.txt -> $v"
+}
+
+install -d -o distroproof -g www-data -m 0755 "$ROOT"
+
+if [ "${1:-}" = "--set-latest" ]; then
+    [ $# -eq 2 ] || die "usage: distroproof-agent-publish --set-latest VERSION"
+    valid_version "$2" || die "invalid version: $2"
+    set_latest "$2"
+    exit 0
+fi
+
+[ $# -ge 2 ] && [ $# -le 3 ] || die "usage: distroproof-agent-publish VERSION STAGING_DIR [--no-latest]"
+version="$1"; staging="$2"; latest=yes
+if [ $# -eq 3 ]; then
+    [ "$3" = "--no-latest" ] || die "unknown option: $3"
+    latest=no
+fi
+valid_version "$version" || die "invalid version: $version"
+[ -d "$staging" ] && [ -f "$staging/SHA256SUMS" ] || die "$staging/SHA256SUMS not found"
+[ ! -e "$ROOT/$version" ] || die "version $version is already published; versions are immutable, bump the version"
+
+# Only plain release file names: distroproof-agent-<target>.tar.gz.
+count=0
+while read -r sum name; do
+    [ -n "${sum}${name}" ] || continue
+    [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || die "bad checksum line: $sum $name"
+    name="${name#\*}"
+    [[ "$name" =~ ^distroproof-agent-[0-9a-z_]+(-[0-9a-z_]+)+\.tar\.gz$ ]] || die "unexpected file name: $name"
+    [ -f "$staging/$name" ] && [ ! -L "$staging/$name" ] || die "missing file: $name"
+    count=$((count + 1))
+done < "$staging/SHA256SUMS"
+[ "$count" -gt 0 ] || die "SHA256SUMS lists no files"
+(cd "$staging" && sha256sum --quiet --strict -c SHA256SUMS) || die "checksum verification failed"
+
+tmp="$ROOT/.incoming-$version-$$"
+trap 'rm -rf "$tmp"' EXIT
+install -d -o distroproof -g www-data -m 0755 "$tmp"
+while read -r _ name; do
+    [ -n "$name" ] || continue
+    name="${name#\*}"
+    install -o distroproof -g www-data -m 0644 "$staging/$name" "$tmp/$name"
+done < "$staging/SHA256SUMS"
+install -o distroproof -g www-data -m 0644 "$staging/SHA256SUMS" "$tmp/SHA256SUMS"
+(cd "$tmp" && sha256sum --quiet --strict -c SHA256SUMS) || die "checksum verification failed after copy"
+mv -T "$tmp" "$ROOT/$version"
+trap - EXIT
+echo "published $ROOT/$version ($count files)"
+
+if [ "$latest" = yes ]; then
+    set_latest "$version"
+fi

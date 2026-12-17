@@ -12,6 +12,7 @@ pub mod elf;
 pub mod executor;
 pub mod guard;
 pub mod journal;
+pub mod oneshot;
 pub mod sandbox;
 pub mod stage;
 pub mod telemetry;

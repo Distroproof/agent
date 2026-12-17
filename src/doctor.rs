@@ -64,6 +64,20 @@ pub async fn run(config: &Config) -> Vec<Check> {
             kubernetes_checks(config, &mut checks).await;
             checks
         }
+        BackendKind::Vm => {
+            // SAFETY: geteuid has no preconditions.
+            let root = unsafe { libc::geteuid() } == 0;
+            checks.push(check(
+                "vm backend",
+                if root { Status::Ok } else { Status::Fail },
+                if root {
+                    "tests run on this machine as root (distroproof-agent oneshot)"
+                } else {
+                    "tests run on this machine as root: run as root"
+                },
+            ));
+            checks
+        }
     }
 }
 

@@ -305,7 +305,7 @@ pub struct PingAgent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentSelf {
     pub version: String,
-    /// "docker" or "kubernetes".
+    /// "docker", "kubernetes" or "vm".
     pub backend: String,
     /// OCI platform of this build, "linux/amd64" or "linux/arm64".
     pub platform: String,
@@ -454,17 +454,20 @@ impl ApiClient {
     }
 
     /// Claim one queued target. Ok(None) when there is nothing to do. One
-    /// attempt: the claim loop owns the backoff.
+    /// attempt: the claim loop owns the backoff. `distros: None` leaves the
+    /// choice to the panel (a vm agent's token is bound to one target).
     pub async fn claim(
         &self,
-        distros: &[String],
+        distros: Option<&[String]>,
         status: &ClaimStatus,
     ) -> Result<Option<Claim>, ApiError> {
         let mut body = serde_json::json!({
             "agent_version": version::long(),
             "schemas": [PLAN_SCHEMA],
-            "distros": distros,
         });
+        if let (Some(obj), Some(distros)) = (body.as_object_mut(), distros) {
+            obj.insert("distros".into(), serde_json::json!(distros));
+        }
         if let (Some(obj), Ok(serde_json::Value::Object(extra))) =
             (body.as_object_mut(), serde_json::to_value(status))
         {

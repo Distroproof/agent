@@ -469,6 +469,54 @@ kubectl auth can-i create pods/exec -n distroproof --as=system:serviceaccount:di
 - Egress filter warnings in the doctor: the CNI does not enforce
   NetworkPolicy, or `networkPolicy.enabled=false`.
 
+## Run on a throwaway VM (oneshot)
+
+`distroproof-agent oneshot` tests one target on the machine it runs on and
+exits: the VM itself is the clean system. The panel uses it to test on
+virtual machines it starts in a customer's cloud account (AWS: official
+AMIs of Ubuntu, Debian, Amazon Linux, Fedora, AlmaLinux, Rocky, CentOS
+Stream, SLES; x86_64 and aarch64). The VM's user-data downloads a static
+binary, runs it once and the instance terminates when it powers off.
+
+```sh
+curl -fsSLO https://distroproof.com/dl/agent/0.4.0/distroproof-agent-x86_64-unknown-linux-musl.tar.gz
+curl -fsSLO https://distroproof.com/dl/agent/0.4.0/SHA256SUMS
+grep x86_64 SHA256SUMS | sha256sum -c -
+tar -xzf distroproof-agent-x86_64-unknown-linux-musl.tar.gz distroproof-agent
+sudo ./distroproof-agent oneshot --api-url https://app.distroproof.com/api/runner/v2 \
+    --token-file /run/distroproof/token --shutdown
+```
+
+- Static (musl) binaries for `x86_64-unknown-linux-musl` and
+  `aarch64-unknown-linux-musl` are on each GitHub release with
+  `SHA256SUMS`, and mirrored to `https://distroproof.com/dl/agent/<version>/`
+  (`latest.txt` names the newest). They run on glibc and musl systems and
+  need nothing from the system but `/bin/sh`.
+- No config file. The token file is read and deleted at once. The agent
+  claims with `backend: "vm"`, `capacity: 1` and no `distros`: the panel
+  binds the token to one target and answers 204 until it is ready, for up
+  to `--max-wait` seconds (default 300).
+- The vm backend runs each step directly on the machine as root through
+  `/bin/sh`, in its own process group (a timeout kills the group) and, on
+  cgroup v2, in the cgroup `/sys/fs/cgroup/distroproof-<target>` (CPU use
+  of everything the test started; it is all stopped at the end). `/dp` is a
+  fresh 0755 directory (relabelled with `restorecon` under SELinux). File
+  reads follow the same rules as the other backends (regular files only,
+  no symlink as the last component, size limit). The reported limits are
+  the machine's CPUs, memory and root filesystem size.
+- The result is posted with retries. Exit code 0 when the panel has it,
+  1 otherwise, 2 for a bad token file.
+- `--shutdown` powers the machine off at the end, also after errors and
+  panics (`poweroff`, then `shutdown -h now`, `systemctl poweroff`,
+  `halt -p`, then forced). A watchdog does the same if the agent hangs.
+  Without the flag nothing is powered off, so it is safe on a dev machine.
+- Logs go to stdout and to `/dev/console` (the serial console, so the
+  cloud's console output shows them).
+- Start it detached from cloud-init (for example with `systemd-run`) when
+  you can: the plan's first step waits for cloud-init and package-manager
+  locks to settle, and it cannot wait for a cloud-init that is waiting for
+  the agent.
+
 ## Development
 
 ```sh
@@ -493,9 +541,17 @@ helm lint charts/distroproof-agent --set agent.name=x --set agent.token=x
 docker build -t ghcr.io/distroproof/agent:dev .
 ```
 
+`tests/oneshot_integration.rs` runs `oneshot` against a mock panel, with
+real shell steps on the vm backend: waiting for the target, claim body,
+facts, retries, 426, no target in time.
+
 Releases: pushing a tag `vX.Y.Z` (equal to the crate's and the chart's
 version) publishes the multi-arch image `ghcr.io/distroproof/agent:X.Y.Z`
-(and `:latest`) and the chart `oci://ghcr.io/distroproof/charts/distroproof-agent`.
+(and `:latest`), the chart `oci://ghcr.io/distroproof/charts/distroproof-agent`
+and the static binaries with `SHA256SUMS` on the GitHub release.
+`scripts/publish-site.sh X.Y.Z` mirrors the release's binaries to
+`https://distroproof.com/dl/agent/X.Y.Z/` (server helper:
+`scripts/server/distroproof-agent-publish`).
 
 ## License
 

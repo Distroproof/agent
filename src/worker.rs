@@ -264,7 +264,7 @@ async fn dispatch(runner: Arc<Runner>, journal: Journal) {
                 .flatten(),
             last_error: last_error.clone(),
         };
-        match runner.api.claim(&distros, &status).await {
+        match runner.api.claim(Some(&distros), &status).await {
             Ok(Some(claim)) => {
                 (idle_n, fail_n) = (0, 0);
                 last_error = None;
@@ -334,6 +334,29 @@ async fn finished(
     let (Some(e), Some(claim)) = (panic, claim) else {
         return;
     };
+    report_panic(runner, journal, &claim, &e).await;
+}
+
+/// Test one claim in a task of its own (`distroproof-agent oneshot`): a
+/// panic is caught and reported like in the service. True when the panel
+/// has the result.
+pub async fn run_claim(runner: Arc<Runner>, journal: Journal, claim: Claim) -> bool {
+    let span = tracing::info_span!("target", target_id = claim.target.id, run_id = %claim.run.id, distro = %claim.target.distro);
+    let (r, j, c) = (runner.clone(), journal.clone(), claim.clone());
+    let task = tokio::spawn(async move { handle_claim(&r, &j, c).await }.instrument(span));
+    match task.await {
+        Ok(reported) => reported,
+        Err(e) => report_panic(&runner, &journal, &claim, &e).await,
+    }
+}
+
+/// A target's task panicked: clean up and report an error for it.
+async fn report_panic(
+    runner: &Runner,
+    journal: &Journal,
+    claim: &Claim,
+    e: &tokio::task::JoinError,
+) -> bool {
     let target = claim.target.id;
     runner.metrics.panics.fetch_add(1, Ordering::Relaxed);
     tracing::error!(target_id = target, error = %e, "target task failed; reporting an error");
@@ -345,6 +368,7 @@ async fn finished(
         Ok(_) => {
             runner.metrics.record_result("error", None);
             let _ = journal.remove(target);
+            true
         }
         Err(e) => {
             runner
@@ -352,6 +376,7 @@ async fn finished(
                 .report_failures
                 .fetch_add(1, Ordering::Relaxed);
             tracing::error!(target_id = target, error = %e, "could not report after a failure; the next start will");
+            false
         }
     }
 }
@@ -371,7 +396,8 @@ impl Drop for RunningGuard {
     }
 }
 
-async fn handle_claim(r: &Runner, journal: &Journal, claim: Claim) {
+/// Test a claim and report it. True when the panel has the result.
+async fn handle_claim(r: &Runner, journal: &Journal, claim: Claim) -> bool {
     let started = Instant::now();
     let id = claim.target.id;
     let _running = RunningGuard::new(&r.metrics);
@@ -440,14 +466,17 @@ async fn handle_claim(r: &Runner, journal: &Journal, claim: Claim) {
             if let Err(e) = journal.remove(id) {
                 tracing::warn!(error = %e, "could not clear the journal entry");
             }
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            true
         }
         Err(e) => {
             // The journal entry stays: the next start reports a crash.
             r.metrics.report_failures.fetch_add(1, Ordering::Relaxed);
             tracing::error!(error = %e, "could not report the result");
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            false
         }
     }
-    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 async fn test_claim(r: &Runner, claim: &Claim, dir: &Path, started: Instant) -> Facts {
@@ -464,6 +493,11 @@ async fn test_claim(r: &Runner, claim: &Claim, dir: &Path, started: Instant) -> 
         return refuse(FailureKind::ClaimInvalid, Some(m));
     }
     let Some(custom) = &target.custom else {
+        if r.config.backend == BackendKind::Vm {
+            // The machine itself is the system (its "image" is the AMI it
+            // was started from), and its token can claim only this target.
+            return download_and_run(r, claim, &target.image, dir, started).await;
+        }
         match r.config.distros.get(&target.distro) {
             Some(image) if *image == target.image => {}
             Some(image) => return refuse(FailureKind::ImageMismatch, Some(image.clone())),

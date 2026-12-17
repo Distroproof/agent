@@ -15,10 +15,10 @@ use distroproof_agent::config::Config;
 use distroproof_agent::executor::{self, Job};
 use distroproof_agent::protocol::{AgentInfo, Plan};
 use distroproof_agent::sandbox;
-use distroproof_agent::{doctor, stage, telemetry, version, worker};
+use distroproof_agent::{doctor, oneshot, stage, telemetry, version, worker};
 
 #[derive(Parser)]
-#[command(name = "distroproof-agent", version = version::GIT_SHA, about = "Runs Distroproof package tests in isolated containers and reports the raw results")]
+#[command(name = "distroproof-agent", version = version::GIT_SHA, about = "Runs Distroproof package tests in isolated containers (or on a throwaway VM) and reports the raw results")]
 struct Cli {
     #[arg(
         long,
@@ -53,6 +53,26 @@ enum Command {
         dp: PathBuf,
         #[arg(long)]
         tmp: Option<PathBuf>,
+    },
+    /// Test the one target the panel bound to this machine's token, on
+    /// this machine itself (a throwaway VM), report it and exit. Needs no
+    /// config file. Exit code 0 when the result was reported.
+    Oneshot {
+        /// Agent API, e.g. https://app.distroproof.com/api/runner/v2
+        #[arg(long)]
+        api_url: String,
+        /// File holding the agent token; deleted as soon as it is read.
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Power the machine off at the end, also after errors and panics.
+        #[arg(long)]
+        shutdown: bool,
+        /// Seconds to wait for the target to be ready on the panel.
+        #[arg(long, default_value_t = 300)]
+        max_wait: u64,
+        /// Private state (the package download).
+        #[arg(long, default_value = "/var/lib/distroproof-agent")]
+        work_dir: PathBuf,
     },
     /// Run a plan (JSON file, as the panel would send it) against a local
     /// package file on one image, without the panel; prints the facts as
@@ -91,6 +111,23 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if let Command::Oneshot {
+        api_url,
+        token_file,
+        shutdown,
+        max_wait,
+        work_dir,
+    } = command
+    {
+        let options = oneshot::Options {
+            api_url,
+            token_file,
+            max_wait: Duration::from_secs(max_wait),
+            poll: Duration::from_secs(3),
+            work_dir,
+        };
+        std::process::exit(oneshot_main(options, shutdown));
     }
     let config = match Config::load(&cli.config) {
         Ok(c) => c,
@@ -158,7 +195,7 @@ fn main() {
                 );
                 Ok(())
             }
-            Command::Version | Command::Stage { .. } => Ok(()),
+            Command::Version | Command::Stage { .. } | Command::Oneshot { .. } => Ok(()),
         }
     });
     if let Err(e) = result {
@@ -167,7 +204,64 @@ fn main() {
     }
 }
 
+/// `oneshot`: logs to stdout and the console, a watchdog against hangs,
+/// panics caught, and with `--shutdown` the machine powers off whatever
+/// happened. Returns the exit code.
+fn oneshot_main(options: oneshot::Options, shutdown: bool) -> i32 {
+    telemetry::init_console_logging();
+    tracing::info!(version = %version::long(), shutdown, "distroproof-agent oneshot");
+    let watchdog =
+        oneshot::Watchdog::start(options.max_wait + Duration::from_secs(600), move || {
+            tracing::error!("watchdog: the agent is stuck; giving up");
+            if shutdown {
+                oneshot::power_off();
+            }
+            std::process::exit(oneshot::EXIT_FAILED);
+        });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let token = oneshot::take_token(&options.token_file)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                oneshot::OneshotError::Failed(format!("cannot start the async runtime: {e}"))
+            })?;
+        let result = runtime.block_on(oneshot::run_with(
+            &options,
+            token,
+            Arc::new(sandbox::vm::VmBackend::new()),
+            Some(&watchdog),
+        ));
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        result
+    }));
+    let code = match result {
+        Ok(Ok(())) => {
+            tracing::info!("done: the result is reported");
+            oneshot::EXIT_REPORTED
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "oneshot failed");
+            e.exit_code()
+        }
+        Err(_) => {
+            tracing::error!("oneshot failed: the agent panicked");
+            oneshot::EXIT_FAILED
+        }
+    };
+    watchdog.disarm();
+    if shutdown {
+        oneshot::power_off();
+    }
+    code
+}
+
 async fn run(config: Config) -> Result<()> {
+    if config.backend == BackendKind::Vm {
+        anyhow::bail!(
+            "the vm backend tests one target per machine: use `distroproof-agent oneshot`"
+        );
+    }
     // Refuses a token file others can read.
     let token = config.token()?;
     let api = ApiClient::new(&config.api_url, token, config.api_timeouts())?;

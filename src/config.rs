@@ -105,6 +105,7 @@ pub struct Config {
     /// Systems this agent tests: panel system key -> image. A claim must
     /// name the same image, so the panel cannot make the agent run
     /// arbitrary images.
+    #[serde(default)]
     pub distros: BTreeMap<String, String>,
 }
 
@@ -225,6 +226,10 @@ pub enum BackendKind {
     Docker,
     /// One pod per test in a Kubernetes namespace.
     Kubernetes,
+    /// The machine itself is the clean system: steps run directly on this
+    /// host as root (a throwaway VM, `distroproof-agent oneshot`).
+    #[serde(alias = "local")]
+    Vm,
 }
 
 impl BackendKind {
@@ -232,6 +237,7 @@ impl BackendKind {
         match self {
             Self::Docker => "docker",
             Self::Kubernetes => "kubernetes",
+            Self::Vm => "vm",
         }
     }
 }
@@ -438,8 +444,13 @@ impl Config {
         if config.concurrency == 0 || config.concurrency > 32 {
             return invalid("concurrency must be between 1 and 32");
         }
-        if config.distros.is_empty() {
+        // The vm backend tests the machine it runs on: no images to map,
+        // and one test at a time (/dp is the machine's own directory).
+        if config.distros.is_empty() && config.backend != BackendKind::Vm {
             return invalid("distros must list at least one system");
+        }
+        if config.backend == BackendKind::Vm && config.concurrency != 1 {
+            return invalid("the vm backend runs one test at a time (concurrency = 1)");
         }
         if parse_size(&config.limits.memory).is_none() {
             return invalid("limits.memory must look like 1536m or 2g");
@@ -617,13 +628,45 @@ impl Config {
                 .cloned()
                 .unwrap_or_else(|| "unlimited".into());
         }
+        if self.backend == BackendKind::Vm {
+            // The whole machine is the test system: report what it has.
+            let machine = crate::sandbox::vm::machine();
+            limits.cpus = machine.cpus.to_string();
+            limits.memory = machine
+                .memory_mib
+                .map_or_else(|| "unknown".into(), |m| format!("{m}m"));
+            limits.pids = 0;
+            limits.tmp_size = "-".into();
+            if let Some(g) = machine.disk_gib {
+                limits.disk = format!("{g}g");
+            }
+        }
         limits
+    }
+
+    /// The config of `distroproof-agent oneshot`: no file, the vm backend,
+    /// one test, no metrics endpoint, text logs.
+    pub fn oneshot(api_url: &str, name: &str, work_dir: &Path) -> Result<Self, ConfigError> {
+        let mut config = Self::parse(&format!(
+            "api_url = {}\nname = {}\nbackend = \"vm\"\nconcurrency = 1\nwork_dir = {}\n\
+             [telemetry]\nlog_format = \"text\"\nlisten = \"\"\nsummary_seconds = 0\n",
+            toml_string(api_url),
+            toml_string(name),
+            toml_string(&work_dir.to_string_lossy()),
+        ))?;
+        config.token_file = PathBuf::new();
+        Ok(config)
     }
 
     /// Memory one test may use, in bytes.
     pub fn test_memory_bytes(&self) -> u64 {
         parse_size(&self.limits.memory).unwrap_or(1536 << 20)
     }
+}
+
+/// A TOML basic string.
+fn toml_string(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
 }
 
 /// "1536m", "2g", "512k", "1048576" -> bytes (binary units; Kubernetes'
@@ -670,6 +713,34 @@ mod tests {
         assert_eq!(c.concurrency, 3);
         assert_eq!(c.telemetry.listen, "127.0.0.1:9187");
         assert_eq!(c.runtime, None);
+    }
+
+    #[test]
+    fn the_vm_backend_needs_no_distros_and_runs_one_test() {
+        let base = "api_url = \"https://x/api\"\nname = \"n\"\n";
+        for kind in ["vm", "local"] {
+            let c =
+                Config::parse(&format!("{base}backend = \"{kind}\"\nconcurrency = 1\n")).unwrap();
+            assert_eq!(c.backend, BackendKind::Vm);
+            assert!(c.distros.is_empty());
+        }
+        assert!(Config::parse(&format!("{base}backend = \"vm\"\nconcurrency = 2\n")).is_err());
+        assert!(Config::parse(&format!("{base}backend = \"vm\"\n")).is_err());
+        assert!(Config::parse(base).is_err(), "docker still needs distros");
+
+        let work = Path::new("/tmp/with \"quotes\"");
+        let c = Config::oneshot("http://panel:8080/api/runner/v2/", "vm-host\"x", work).unwrap();
+        assert_eq!(c.backend, BackendKind::Vm);
+        assert_eq!(c.api_url, "http://panel:8080/api/runner/v2");
+        assert_eq!(c.name, "vm-host\"x");
+        assert_eq!(c.work_dir, work);
+        assert_eq!(c.concurrency, 1);
+        assert!(c.telemetry.listen.is_empty());
+        assert!(!c.custom_images.enabled);
+        let limits = c.effective_limits();
+        assert_eq!(limits.pids, 0);
+        assert!(limits.cpus.parse::<usize>().unwrap() >= 1);
+        assert!(Config::oneshot("ftp://x", "n", work).is_err());
     }
 
     #[test]

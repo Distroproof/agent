@@ -1,7 +1,7 @@
 //! Sandbox backends: where a target's clean system comes from. Docker (one
-//! container per target on this host) and Kubernetes (one pod per target in
-//! a namespace) implement the same two traits, so the pipeline and worker do
-//! not change.
+//! container per target on this host), Kubernetes (one pod per target in a
+//! namespace) and vm (the machine itself, a throwaway VM) implement the
+//! same two traits, so the pipeline and worker do not change.
 //!
 //! Contract for implementations:
 //! - `create` returns a running system whose /dp holds exactly the files of
@@ -26,12 +26,14 @@ pub mod capture;
 pub mod docker;
 pub mod fake;
 pub mod kubernetes;
+pub mod vm;
 
 /// The backend the config selects.
 pub async fn from_config(config: &Config) -> Result<Arc<dyn Backend>, SandboxError> {
     Ok(match config.backend {
         BackendKind::Docker => Arc::new(docker::DockerBackend::new(config)),
         BackendKind::Kubernetes => Arc::new(kubernetes::KubernetesBackend::new(config).await?),
+        BackendKind::Vm => Arc::new(vm::VmBackend::new()),
     })
 }
 

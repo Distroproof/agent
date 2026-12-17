@@ -42,6 +42,52 @@ pub fn init_logging(format: &str) {
     }
 }
 
+/// `oneshot` on a VM: text lines to stdout and to the system console
+/// (/dev/console, usually the serial port, so the cloud's console output
+/// shows them), when it can be opened. Console writes never block.
+pub fn init_console_logging() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use tracing_subscriber::EnvFilter;
+    let console = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open("/dev/console")
+        .ok()
+        .map(|f| Arc::new(std::sync::Mutex::new(f)));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let result = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(move || Tee {
+            console: console.clone(),
+        })
+        .try_init();
+    if let Err(e) = result {
+        eprintln!("logging already initialised: {e}");
+    }
+}
+
+struct Tee {
+    console: Option<Arc<std::sync::Mutex<std::fs::File>>>,
+}
+
+impl std::io::Write for Tee {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stdout().write_all(buf);
+        if let Some(c) = &self.console {
+            if let Ok(mut f) = c.lock() {
+                let _ = f.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().flush()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub claims: AtomicU64,

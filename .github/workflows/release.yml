@@ -3,6 +3,9 @@ name: Release
 # On a tag v*: build the agent image natively for linux/amd64 and
 # linux/arm64, publish it as ghcr.io/distroproof/agent:<version> and
 # :latest, then publish the Helm chart to oci://ghcr.io/distroproof/charts.
+# Also build static (musl) binaries for x86_64 and aarch64 and publish them
+# with SHA256SUMS on the GitHub release (VMs download them in user-data;
+# scripts/publish-site.sh mirrors them to distroproof.com/dl/agent/).
 
 on:
   push:
@@ -86,6 +89,95 @@ jobs:
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
+
+  binaries:
+    name: static binary (${{ matrix.target }})
+    needs: verify
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "${TARGET}"
+          rustup default stable
+      - name: Install cargo-zigbuild
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/zigbuild"
+          "${RUNNER_TEMP}/zigbuild/bin/pip" install --quiet "cargo-zigbuild==0.24.0" "ziglang==0.16.0"
+          echo "${RUNNER_TEMP}/zigbuild/bin" >> "${GITHUB_PATH}"
+      - name: Build
+        run: |
+          DP_GIT_SHA=$(git rev-parse --short=12 HEAD) \
+            cargo zigbuild --release --locked -p distroproof-agent --target "${TARGET}"
+      - name: Check it is static and runs on glibc and musl systems
+        run: |
+          bin="target/${TARGET}/release/distroproof-agent"
+          file "$bin"
+          file "$bin" | grep -q "statically linked"
+          "$bin" version
+          "$bin" oneshot --help
+          for image in debian:12 amazonlinux:2023 fedora:latest alpine:3.22; do
+            docker run --rm -v "$PWD/$bin:/a:ro" "$image" /a version
+          done
+      - name: Package
+        run: |
+          name="distroproof-agent-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/distroproof-agent" LICENSE NOTICE "dist/${name}/"
+          # Reproducible archive: fixed order, owner and times, no gzip name.
+          epoch=$(git log -1 --format=%ct)
+          tar -C "dist/${name}" --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@${epoch}" -cf - distroproof-agent LICENSE NOTICE | gzip -9n > "dist/${name}.tar.gz"
+          rm -rf "dist/${name}"
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  github-release:
+    name: GitHub release (binaries + SHA256SUMS)
+    needs: [verify, binaries]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum distroproof-agent-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 2
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            prerelease=()
+            case "${TAG}" in *-*) prerelease=(--prerelease) ;; esac
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --title "distroproof-agent ${TAG}" --generate-notes --verify-tag "${prerelease[@]}"
+          fi
+          gh release upload "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
 
   manifest:
     name: multi-arch image

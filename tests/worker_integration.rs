@@ -391,7 +391,10 @@ async fn an_incompatible_agent_is_told_why_and_keeps_polling() {
     let config = config(&panel, work.path());
     let api =
         ApiClient::new(&config.api_url, Secret::new("t"), config.api_timeouts()).expect("client");
-    let err = api.claim(&[], &Default::default()).await.expect_err("426");
+    let err = api
+        .claim(Some(&[]), &Default::default())
+        .await
+        .expect_err("426");
     assert!(err.to_string().contains("plan schema 2"), "{err}");
     let h = Harness::start(&panel, FakeBackend::new(passing));
     panel.wait_for("/claim", 3).await;
