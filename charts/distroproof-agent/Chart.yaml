@@ -2,8 +2,8 @@ apiVersion: v2
 name: distroproof-agent
 description: Runs Distroproof Linux package tests on your own Kubernetes cluster, one locked-down pod per test.
 type: application
-version: 0.3.1
-appVersion: "0.3.1"
+version: 0.4.0
+appVersion: "0.4.0"
 kubeVersion: ">=1.27.0-0"
 home: https://distroproof.com
 sources:
